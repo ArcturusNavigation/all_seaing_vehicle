@@ -11,8 +11,40 @@ from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 import launch_ros
 import os
+import re
 import subprocess
 import yaml
+
+
+def light_sensor_urdf(urdf_path, used_camera="front_left", used_rate=10.0, unused_rate=1.0):
+    """
+    Writes a copy of the simulated boat's URDF with lower camera frame rates and returns its path.
+
+    Gazebo renders every sensor frame before simulated time moves on. The boat model has three
+    1280x720 cameras at 30 Hz, and this launch file only uses the front-left one (the other two
+    cameras' perception nodes are commented out below), so most of that rendering is unused.
+    The copy keeps the resolution and the LiDAR unchanged, sets the used camera to `used_rate` Hz
+    (the LiDAR's rate, which is what the camera-LiDAR fusion pairs it with) and the unused cameras
+    to `unused_rate` Hz. The copy goes to /tmp so the URDF in the repository is not modified.
+    """
+    with open(urdf_path, "r") as f:
+        urdf = f.read()
+
+    def set_rate(match):
+        rate = used_rate if match.group(2) == used_camera else unused_rate
+        return f"{match.group(1)}{rate}{match.group(4)}"
+
+    urdf, n = re.subn(
+        r'(<sensor name="(\w+)_camera_sensor" type="camera">.*?<update_rate>)([0-9.]+)(</update_rate>)',
+        set_rate, urdf, flags=re.DOTALL)
+    if n == 0:
+        raise RuntimeError(f"sensors:=light found no camera sensors in {urdf_path}")
+    out_dir = "/tmp/all_seaing_sim"
+    os.makedirs(out_dir, exist_ok=True)
+    out_path = os.path.join(out_dir, "wamv_target_light_sensors.urdf")
+    with open(out_path, "w") as f:
+        f.write(urdf)
+    return out_path
 
 
 def launch_setup(context, *args, **kwargs):
@@ -79,6 +111,8 @@ def launch_setup(context, *args, **kwargs):
     world = str(context.perform_substitution(LaunchConfiguration("world")))
     tasks = str(context.perform_substitution(LaunchConfiguration("tasks")))
     task_manager = str(context.perform_substitution(LaunchConfiguration("task_manager")))
+    # sensors: "full" = the boat model as it is; "light" = fewer camera frames, see light_sensor_urdf()
+    sensors = str(context.perform_substitution(LaunchConfiguration("sensors")))
 
     ekf_node = launch_ros.actions.Node(
         package="robot_localization",
@@ -883,6 +917,9 @@ def launch_setup(context, *args, **kwargs):
     )
 
     extra_gz_args = "-v -s 0" if no_gui == "true" else "-v 0"
+    sim_urdf = f"{description_prefix}/urdf/xdrive_wamv/wamv_target.urdf"
+    if sensors == "light":
+        sim_urdf = light_sensor_urdf(sim_urdf)
     sim_ld = IncludeLaunchDescription(
         PythonLaunchDescriptionSource([vrx_gz_prefix, "/launch/competition.launch.py"]),
         launch_arguments={
@@ -892,7 +929,7 @@ def launch_setup(context, *args, **kwargs):
             # "world": "speed_course_world.sdf",
             # "world": "scan_dock_deliver_task.sdf",
             # "world": "roboboat_full_course.sdf",
-            "urdf": f"{description_prefix}/urdf/xdrive_wamv/wamv_target.urdf",
+            "urdf": sim_urdf,
             "extra_gz_args": extra_gz_args,
         }.items(),
     )
@@ -1011,6 +1048,14 @@ def generate_launch_description():
                 "(entry_gates, follow_buoy_path, speed_challenge, docking, mechanism_navigation, "
                 "return_home, harbor_alert, delivery_server, follow_buoy_pid, speed_challenge_pid, "
                 "docking_fallback)",
+            ),
+            DeclareLaunchArgument(
+                "sensors",
+                default_value="full",
+                choices=["full", "light"],
+                description="'light' lowers the simulated camera frame rates (used camera 10 Hz, "
+                "unused cameras 1 Hz) so the simulation runs faster on machines without a "
+                "dedicated GPU. Resolution and LiDAR are unchanged",
             ),
             DeclareLaunchArgument(
                 "task_manager",
