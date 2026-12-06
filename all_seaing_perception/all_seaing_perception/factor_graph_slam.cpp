@@ -25,6 +25,7 @@ FactorGraphSLAM::FactorGraphSLAM() : Node("factor_graph_slam") {
     this->declare_parameter<double>("banner_assoc_distance_threshold", 1.0);
     this->declare_parameter<double>("init_xy_noise", 1.0);
     this->declare_parameter<double>("init_theta_noise", 1.0);
+    this->declare_parameter<double>("add_object_xy_noise", 1.0);
     this->declare_parameter<bool>("track_robot", true);
     this->declare_parameter<bool>("imu_predict", true);
     this->declare_parameter<bool>("gps_update", true);
@@ -57,6 +58,7 @@ FactorGraphSLAM::FactorGraphSLAM() : Node("factor_graph_slam") {
     m_banner_assoc_dist_thres = this->get_parameter("banner_assoc_distance_threshold").as_double();
     m_init_xy_noise = this->get_parameter("init_xy_noise").as_double();
     m_init_theta_noise = this->get_parameter("init_theta_noise").as_double();
+    m_add_object_xy_noise = this->get_parameter("add_object_xy_noise").as_double();
     m_gps_update = this->get_parameter("gps_update").as_bool();
     // m_fov_obstacle_drop_thresh = this->get_parameter("fov_obstacle_drop_thresh").as_double();
     m_fov_angle = this->get_parameter("fov_angle").as_double();
@@ -314,35 +316,42 @@ void FactorGraphSLAM::add_object(const std::shared_ptr<all_seaing_interfaces::sr
         return;
     }
     add_object_to_map(request->label, request->x, request->y);
-    // TODO: set success/message from the actual result once add_object_to_map is implemented
-    response->success = false;
-    response->message = "add_object received, but adding objects to the factor graph is not implemented yet";
+    response->success = true;
+    response->message = "object added to the global map";
 }
 
 void FactorGraphSLAM::add_object_to_map(int label, double x, double y){
-    // TODO: add the object as a new landmark in the factor graph and the tracked map:
-    //  - create a new landmark key gtsam::Symbol('l', m_num_obj) and insert its initial estimate
-    //    gtsam::Point2(x, y), with a prior factor expressing how certain the manual position is
-    //  - create the corresponding ObjectCloud (label, global point (x, y)) and push it to
-    //    m_tracked_obstacles / increment m_num_obj, so data association can match future detections to it
-    //  - update & publish the maps (update_estimates / update_maps / publish_maps)
-    gtsam::Key new_object_key;
-    new_object_key = gtsam::Symbol('l', m_obstacle_id);
+    // Create the tracked obstacle with just the global centroid (x, y) (no point cloud);
+    // update_maps() keeps its global & local points in sync with the estimate from then on
+    all_seaing_interfaces::msg::Obstacle obstacle_msg;
+    obstacle_msg.global_point.point.x = x;
+    obstacle_msg.global_point.point.y = y;
+    all_seaing_perception::Obstacle<pcl::PointXYZHSV> obstacle(m_local_header, m_global_header, obstacle_msg);
+    obstacle.set_local_point(convert_to_local(obstacle.get_global_point()));
+    auto obj = std::make_shared<all_seaing_perception::ObjectCloud<pcl::PointXYZHSV>>(
+    m_last_nav_time, label, obstacle);
+    m_num_obj++;
+    obj->obstacle.set_id(m_obstacle_id++);
+    obj->mean_pred = Eigen::Vector2d(x, y);
+    m_tracked_obstacles.push_back(obj);
+
+    // Add the landmark to the factor graph with a prior factor at (x, y): iSAM2 requires every new
+    // variable to appear in a factor, and the prior is the manual "measurement" (add_object_xy_noise)
+    gtsam::Key new_object_key = gtsam::Symbol('l', m_obstacle_id);
     m_tracked_obstacles.back()->node_key = new_object_key;
-    Eigen::Vector2d projected_global = Eigen::Vector2d(m_robot_pos_mean(0), m_robot_pos_mean(1)) +
-            range * Eigen::Vector2d(std::cos(bearing + m_robot_pos_mean(2)),
-                                    std::sin(bearing + m_robot_pos_mean(2)));
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values initialEstimate;
+    initialEstimate.insert(new_object_key, gtsam::Point2(x, y));
+    graph.add(gtsam::PriorFactor<gtsam::Point2>(new_object_key, gtsam::Point2(x, y),
+        gtsam::noiseModel::Diagonal::Sigmas(gtsam::Vector2(m_add_object_xy_noise, m_add_object_xy_noise))));
+    m_isam2->update(graph, initialEstimate);
 
-    float range, bearing;
-    int signature;
-    // wip, working off of example in line 1157
-    std::tie(range, bearing, signature) = all_seaing_perception::local_to_range_bearing_signature(
-        detected_obstacles[i]->obstacle.get_local_point(), detected_obstacles[i]->label);
-    Eigen::Vector2d projected_global = Eigen::Vector2d(m_robot_pos_mean(0), m_robot_pos_mean(1)) +
-        range * Eigen::Vector2d(std::cos(bearing + m_robot_pos_mean(2)),
-                                std::sin(bearing + m_robot_pos_mean(2)));
+    // update the means & covariances of everything and publish the new map
+    this->update_estimates();
+    this->update_maps();
+    this->publish_maps();
 
-    initialEstimate.insert(new_object_key, projected_global);
+    m_run_log->info("object_added_manually", {{"label", label}, {"id", obj->obstacle.get_id()}, {"x", x}, {"y", y}});
 }
 
 template <typename T_matrix> std::string matrix_to_string(T_matrix matrix) {

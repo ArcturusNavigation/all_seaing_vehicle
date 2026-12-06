@@ -28,6 +28,7 @@ object_tracking_map:
     init_new_cov: 50.0
     banner_init_new_cov: 50.0
     banner_init_new_theta_cov: 10.0
+    add_object_xy_noise: 1.0 # position std [m] of objects added manually through the add_object service
     track_robot: True
     track_banners: True
     banners_slam: True

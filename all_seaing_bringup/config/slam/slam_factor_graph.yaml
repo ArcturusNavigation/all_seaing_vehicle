@@ -31,6 +31,7 @@ factor_graph_slam:
     banner_assoc_distance_threshold: 500.0
     init_xy_noise: 0.7
     init_theta_noise: 0.25
+    add_object_xy_noise: 1.0 # position std [m] of objects added manually through the add_object service
     track_banners: True
     imu_predict: True
     gps_update: True

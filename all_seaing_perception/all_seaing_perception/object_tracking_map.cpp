@@ -20,6 +20,7 @@ ObjectTrackingMap::ObjectTrackingMap() : Node("object_tracking_map") {
     this->declare_parameter<double>("new_banner_slam_threshold", 1.0);
     this->declare_parameter<double>("init_xy_noise", 1.0);
     this->declare_parameter<double>("init_theta_noise", 1.0);
+    this->declare_parameter<double>("add_object_xy_noise", 1.0);
     this->declare_parameter<double>("init_new_cov", 10.0);
     this->declare_parameter<double>("banner_init_new_cov", 10.0);
     this->declare_parameter<double>("banner_init_new_theta_cov", 10.0);
@@ -48,6 +49,7 @@ ObjectTrackingMap::ObjectTrackingMap() : Node("object_tracking_map") {
     m_new_banner_slam_thres = this->get_parameter("new_banner_slam_threshold").as_double();
     m_init_xy_noise = this->get_parameter("init_xy_noise").as_double();
     m_init_theta_noise = this->get_parameter("init_theta_noise").as_double();
+    m_add_object_xy_noise = this->get_parameter("add_object_xy_noise").as_double();
     m_init_new_cov = this->get_parameter("init_new_cov").as_double();
     m_banner_init_new_cov = this->get_parameter("banner_init_new_cov").as_double();
     m_banner_init_new_theta_cov = this->get_parameter("banner_init_new_theta_cov").as_double();
@@ -341,19 +343,51 @@ void ObjectTrackingMap::add_object(const std::shared_ptr<all_seaing_interfaces::
         return;
     }
     add_object_to_map(request->label, request->x, request->y);
-    // TODO: set success/message from the actual result once add_object_to_map is implemented
-    response->success = false;
-    response->message = "add_object received, but adding objects to the EKF is not implemented yet";
+    response->success = true;
+    response->message = "object added to the global map";
 }
 
 void ObjectTrackingMap::add_object_to_map(int label, double x, double y){
-    // TODO: add the object as a new landmark in the EKF state and the tracked map:
-    //  - extend m_state with the landmark position (x, y) and m_cov with its initial covariance
-    //    (zero cross-covariance, diagonal expressing how certain the manual position is;
-    //    insert before the banner block if m_track_banners && m_banners_slam) and update m_mat_size
-    //  - create the corresponding ObjectCloud (label, global point (x, y)) and push it to
-    //    m_tracked_obstacles / increment m_num_obj, so data association can match future detections to it
-    //  - update & publish the maps (update_maps / publish_maps)
+    // Create the tracked obstacle with just the global centroid (x, y) (no point cloud);
+    // update_maps() keeps its global & local points in sync with the estimate from then on
+    all_seaing_interfaces::msg::Obstacle obstacle_msg;
+    obstacle_msg.global_point.point.x = x;
+    obstacle_msg.global_point.point.y = y;
+    all_seaing_perception::Obstacle<pcl::PointXYZHSV> obstacle(m_local_header, m_global_header, obstacle_msg);
+    auto obj = std::make_shared<all_seaing_perception::ObjectCloud<pcl::PointXYZHSV>>(
+        m_last_nav_time, label, obstacle);
+    m_num_obj++;
+    obj->obstacle.set_id(m_obstacle_id++);
+    m_tracked_obstacles.push_back(obj);
+
+    // initial covariance of the manually added landmark (how certain the manual position is)
+    Eigen::Matrix<float, 2, 2> init_new_cov{
+        {(float)(m_add_object_xy_noise*m_add_object_xy_noise), 0},
+        {0, (float)(m_add_object_xy_noise*m_add_object_xy_noise)},
+    };
+    m_mat_size = (m_track_banners && m_banners_slam)? (3 + 2 * m_num_obj + 3 * m_num_banners) : (3 + 2 * m_num_obj);
+    if (m_track_robot) {
+        // extend the EKF state & covariance with the new landmark at (x, y), moving the banner
+        // block (when banners are in the state) back so it stays after the object block
+        int banner_block = (m_track_banners && m_banners_slam) ? 3 * m_num_banners : 0;
+        m_state.conservativeResize(m_mat_size);
+        Eigen::VectorXf copy_state = m_state.segment(3 + 2 * m_num_obj - 2, banner_block);
+        m_state.tail(banner_block) = copy_state;
+        m_state.segment(3 + 2 * m_num_obj - 2, 2) = Eigen::Vector2f(x, y);
+        m_cov.conservativeResizeLike(Eigen::MatrixXf::Zero(m_mat_size, m_mat_size));
+        Eigen::MatrixXf copy_cov = m_cov.block(3 + 2 * m_num_obj - 2, 3 + 2 * m_num_obj - 2, banner_block, banner_block);
+        m_cov.bottomRightCorner(banner_block, banner_block) = copy_cov;
+        m_cov.block(3 + 2 * m_num_obj - 2, 3 + 2 * m_num_obj - 2, 2, 2) = init_new_cov;
+    } else {
+        m_tracked_obstacles.back()->mean_pred = Eigen::Vector2f(x, y);
+        m_tracked_obstacles.back()->cov = init_new_cov;
+    }
+
+    // update the tracked obstacles' global & local points and publish the new map
+    this->update_maps();
+    this->publish_maps();
+
+    m_run_log->info("object_added_manually", {{"label", label}, {"id", obj->obstacle.get_id()}, {"x", x}, {"y", y}});
 }
 
 template <typename T_matrix> std::string matrix_to_string(T_matrix matrix) {

@@ -129,6 +129,7 @@ private:
     double m_duplicate_thresh;
     double m_obstacle_drop_thresh, m_range_drop_thresh;
     double m_init_new_cov, m_banner_init_new_cov, m_banner_init_new_theta_cov, m_init_xy_noise, m_init_theta_noise;
+    double m_add_object_xy_noise; // position std [m] of objects added manually through `add_object`
     bool m_gps_update;
     double m_normalize_drop_dist;
     double m_odom_refresh_rate;
