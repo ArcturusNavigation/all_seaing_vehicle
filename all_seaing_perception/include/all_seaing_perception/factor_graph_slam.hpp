@@ -62,6 +62,7 @@
 #include "all_seaing_perception/obstacle.hpp"
 #include "all_seaing_perception/factor_graph_utilities.hpp"
 #include "all_seaing_interfaces/srv/restart_slam.hpp"
+#include "all_seaing_interfaces/srv/add_object.hpp"
 
 #include <opencv2/opencv.hpp>
 #include <opencv2/imgproc.hpp>
@@ -109,6 +110,14 @@ private:
     void restart_slam(const std::shared_ptr<all_seaing_interfaces::srv::RestartSLAM::Request> request,
           std::shared_ptr<all_seaing_interfaces::srv::RestartSLAM::Response> response);
 
+    // `add_object` service callback: manually add an object into the global map (e.g. from the
+    // control panel), at (x, y) in the SLAM global frame (m_slam_frame_id) with the given label
+    void add_object(const std::shared_ptr<all_seaing_interfaces::srv::AddObject::Request> request,
+          std::shared_ptr<all_seaing_interfaces::srv::AddObject::Response> response);
+
+    // Insert the manually added object into the factor graph as a new landmark (TODO: not implemented)
+    void add_object_to_map(int label, double x, double y);
+
     // Member variables
     std::vector<std::shared_ptr<all_seaing_perception::ObjectCloud<pcl::PointXYZHSV>>> m_tracked_obstacles;
     std::vector<std::shared_ptr<all_seaing_perception::Banner>> m_tracked_banners;
@@ -120,6 +129,7 @@ private:
     double m_duplicate_thresh;
     double m_obstacle_drop_thresh, m_range_drop_thresh;
     double m_init_new_cov, m_banner_init_new_cov, m_banner_init_new_theta_cov, m_init_xy_noise, m_init_theta_noise;
+    double m_add_object_xy_noise; // position std [m] of objects added manually through `add_object`
     bool m_gps_update;
     double m_normalize_drop_dist;
     double m_odom_refresh_rate;
@@ -204,6 +214,9 @@ private:
 
     // SLAM restart service
     rclcpp::Service<all_seaing_interfaces::srv::RestartSLAM>::SharedPtr m_restart_service;
+
+    // Manual object addition service
+    rclcpp::Service<all_seaing_interfaces::srv::AddObject>::SharedPtr m_add_object_service;
 
 public:
     FactorGraphSLAM();

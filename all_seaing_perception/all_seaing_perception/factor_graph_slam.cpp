@@ -25,6 +25,7 @@ FactorGraphSLAM::FactorGraphSLAM() : Node("factor_graph_slam") {
     this->declare_parameter<double>("banner_assoc_distance_threshold", 1.0);
     this->declare_parameter<double>("init_xy_noise", 1.0);
     this->declare_parameter<double>("init_theta_noise", 1.0);
+    this->declare_parameter<double>("add_object_xy_noise", 1.0);
     this->declare_parameter<bool>("track_robot", true);
     this->declare_parameter<bool>("imu_predict", true);
     this->declare_parameter<bool>("gps_update", true);
@@ -57,6 +58,7 @@ FactorGraphSLAM::FactorGraphSLAM() : Node("factor_graph_slam") {
     m_banner_assoc_dist_thres = this->get_parameter("banner_assoc_distance_threshold").as_double();
     m_init_xy_noise = this->get_parameter("init_xy_noise").as_double();
     m_init_theta_noise = this->get_parameter("init_theta_noise").as_double();
+    m_add_object_xy_noise = this->get_parameter("add_object_xy_noise").as_double();
     m_gps_update = this->get_parameter("gps_update").as_bool();
     // m_fov_obstacle_drop_thresh = this->get_parameter("fov_obstacle_drop_thresh").as_double();
     m_fov_angle = this->get_parameter("fov_angle").as_double();
@@ -191,6 +193,8 @@ FactorGraphSLAM::FactorGraphSLAM() : Node("factor_graph_slam") {
 
     m_restart_service = this->create_service<all_seaing_interfaces::srv::RestartSLAM>("restart_slam", std::bind(&FactorGraphSLAM::restart_slam, this, std::placeholders::_1, std::placeholders::_2));
 
+    m_add_object_service = this->create_service<all_seaing_interfaces::srv::AddObject>("add_object", std::bind(&FactorGraphSLAM::add_object, this, std::placeholders::_1, std::placeholders::_2));
+
     if (m_track_banners){
         m_banners_sub = 
             this->create_subscription<all_seaing_interfaces::msg::LabeledObjectPlaneArray>(
@@ -300,6 +304,54 @@ void FactorGraphSLAM::restart_slam(const std::shared_ptr<all_seaing_interfaces::
         m_tracked_banners = std::vector<std::shared_ptr<all_seaing_perception::Banner>>();
         m_num_banners = 0;
     }
+}
+
+void FactorGraphSLAM::add_object(const std::shared_ptr<all_seaing_interfaces::srv::AddObject::Request> request,
+          std::shared_ptr<all_seaing_interfaces::srv::AddObject::Response> response){
+    RCLCPP_INFO(this->get_logger(), "ADDING OBJECT TO GLOBAL MAP: label=%d, x=%lf, y=%lf",
+                request->label, request->x, request->y);
+    if (m_first_state){
+        response->success = false;
+        response->message = "SLAM not initialized yet (no pose state)";
+        return;
+    }
+    add_object_to_map(request->label, request->x, request->y);
+    response->success = true;
+    response->message = "object added to the global map";
+}
+
+void FactorGraphSLAM::add_object_to_map(int label, double x, double y){
+    // Create the tracked obstacle with just the global centroid (x, y) (no point cloud);
+    // update_maps() keeps its global & local points in sync with the estimate from then on
+    all_seaing_interfaces::msg::Obstacle obstacle_msg;
+    obstacle_msg.global_point.point.x = x;
+    obstacle_msg.global_point.point.y = y;
+    all_seaing_perception::Obstacle<pcl::PointXYZHSV> obstacle(m_local_header, m_global_header, obstacle_msg);
+    obstacle.set_local_point(convert_to_local(obstacle.get_global_point()));
+    auto obj = std::make_shared<all_seaing_perception::ObjectCloud<pcl::PointXYZHSV>>(
+    m_last_nav_time, label, obstacle);
+    m_num_obj++;
+    obj->obstacle.set_id(m_obstacle_id++);
+    obj->mean_pred = Eigen::Vector2d(x, y);
+    m_tracked_obstacles.push_back(obj);
+
+    // Add the landmark to the factor graph with a prior factor at (x, y): iSAM2 requires every new
+    // variable to appear in a factor, and the prior is the manual "measurement" (add_object_xy_noise)
+    gtsam::Key new_object_key = gtsam::Symbol('l', m_obstacle_id);
+    m_tracked_obstacles.back()->node_key = new_object_key;
+    gtsam::NonlinearFactorGraph graph;
+    gtsam::Values initialEstimate;
+    initialEstimate.insert(new_object_key, gtsam::Point2(x, y));
+    graph.add(gtsam::PriorFactor<gtsam::Point2>(new_object_key, gtsam::Point2(x, y),
+        gtsam::noiseModel::Diagonal::Sigmas(gtsam::Vector2(m_add_object_xy_noise, m_add_object_xy_noise))));
+    m_isam2->update(graph, initialEstimate);
+
+    // update the means & covariances of everything and publish the new map
+    this->update_estimates();
+    this->update_maps();
+    this->publish_maps();
+
+    m_run_log->info("object_added_manually", {{"label", label}, {"id", obj->obstacle.get_id()}, {"x", x}, {"y", y}});
 }
 
 template <typename T_matrix> std::string matrix_to_string(T_matrix matrix) {
