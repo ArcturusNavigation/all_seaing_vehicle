@@ -73,6 +73,12 @@ def launch_setup(context, *args, **kwargs):
     launch_rviz = LaunchConfiguration("launch_rviz")
     no_gui = str(context.perform_substitution(LaunchConfiguration("no_gui")))
     use_waypoint_client = LaunchConfiguration("use_waypoint_client")
+    # world: SDF file under vrx_gz/worlds (e.g. "rb2025/entry_gates.sdf")
+    # tasks: which task servers to start ("all", "none", or a comma-separated list of names)
+    # task_manager: start run_tasks.py and task_init.py ("auto" = only when tasks is "all")
+    world = str(context.perform_substitution(LaunchConfiguration("world")))
+    tasks = str(context.perform_substitution(LaunchConfiguration("tasks")))
+    task_manager = str(context.perform_substitution(LaunchConfiguration("task_manager")))
 
     ekf_node = launch_ros.actions.Node(
         package="robot_localization",
@@ -881,7 +887,7 @@ def launch_setup(context, *args, **kwargs):
         PythonLaunchDescriptionSource([vrx_gz_prefix, "/launch/competition.launch.py"]),
         launch_arguments={
             # "world": "rb2025/rb2025_task1_task2.sdf",
-            "world": "rb2025/follow_path_new.sdf",
+            "world": world,
             # "world": "follow_path_task.sdf",
             # "world": "speed_course_world.sdf",
             # "world": "scan_dock_deliver_task.sdf",
@@ -898,6 +904,43 @@ def launch_setup(context, *args, **kwargs):
                                                 "foxglove_bridge_launch.xml")),
         launch_arguments={"port": "8765", "address": "127.0.0.1", "use_sim_time": "true"}.items(),
     )
+
+    # Task servers that the `tasks` launch argument can select, by name. Every task server
+    # idles at 30-40% of a CPU core, so starting only the one under test speeds up the simulation.
+    task_servers = {
+        "entry_gates": entry_gates,
+        "follow_buoy_path": follow_buoy_path,
+        "speed_challenge": speed_challenge,
+        "docking": docking,
+        "mechanism_navigation": mechanism_navigation,
+        "return_home": return_home,
+        "harbor_alert": harbor_alert,
+        "delivery_server": delivery_server,
+        "follow_buoy_pid": follow_buoy_pid,
+        "speed_challenge_pid": speed_challenge_pid,
+        "docking_fallback": docking_fallback,
+    }
+    # "all" keeps the set that this launch file has always started (no PID fallbacks)
+    default_tasks = ["entry_gates", "follow_buoy_path", "speed_challenge", "docking",
+                     "mechanism_navigation", "return_home", "harbor_alert", "delivery_server"]
+    requested_tasks = [name.strip() for name in tasks.split(",") if name.strip()]
+    if requested_tasks == ["all"]:
+        requested_tasks = default_tasks
+    elif requested_tasks == ["none"]:
+        requested_tasks = []
+    unknown_tasks = [name for name in requested_tasks if name not in task_servers]
+    if unknown_tasks:
+        raise RuntimeError(
+            f"Unknown task server(s) in tasks:={tasks}: {unknown_tasks}. "
+            f"Use 'all', 'none', or a comma-separated list of: {', '.join(task_servers)}"
+        )
+    selected_task_servers = [task_servers[name] for name in requested_tasks]
+
+    # The task manager (run_tasks.py) runs the hard-coded task list and waits for every server in
+    # it, so by default it only starts together with the full set of task servers. Without it,
+    # start a task by hand: ros2 action send_goal /<action_name> all_seaing_interfaces/action/Task "{}"
+    start_task_manager = (task_manager == "true") or (task_manager == "auto" and tasks.strip() == "all")
+    task_manager_nodes = [run_tasks, task_init_server] if start_task_manager else []
 
     return [
         foxglove_ld,
@@ -932,20 +975,9 @@ def launch_setup(context, *args, **kwargs):
         grid_map_generator,
         onshore_node,
         heartbeat_reporter,
-        run_tasks,
-        task_init_server,
-        entry_gates,
-        follow_buoy_path,
-        speed_challenge,
-        docking,
-        mechanism_navigation,
-        return_home,
-        harbor_alert,
-        delivery_server,
+        *task_manager_nodes,
+        *selected_task_servers,
         sound_signal_node,
-        # follow_buoy_pid,
-        # speed_challenge_pid,
-        # docking_fallback,
         rviz_waypoint_sender,
         # map_to_odom,
         wamv_base_link,
@@ -965,6 +997,27 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "use_waypoint_client", default_value="false", choices=["true", "false"]
+            ),
+            DeclareLaunchArgument(
+                "world",
+                default_value="rb2025/follow_path_new.sdf",
+                description="Simulation world: an SDF file under vrx_gz/worlds, "
+                "e.g. rb2025/entry_gates.sdf or rb2025/safe_passage_draft.sdf",
+            ),
+            DeclareLaunchArgument(
+                "tasks",
+                default_value="all",
+                description="Task servers to start: 'all', 'none', or a comma-separated list "
+                "(entry_gates, follow_buoy_path, speed_challenge, docking, mechanism_navigation, "
+                "return_home, harbor_alert, delivery_server, follow_buoy_pid, speed_challenge_pid, "
+                "docking_fallback)",
+            ),
+            DeclareLaunchArgument(
+                "task_manager",
+                default_value="auto",
+                choices=["auto", "true", "false"],
+                description="Start run_tasks.py and task_init.py. 'auto' starts them only when "
+                "tasks is 'all'",
             ),
             OpaqueFunction(function=launch_setup),
         ]
