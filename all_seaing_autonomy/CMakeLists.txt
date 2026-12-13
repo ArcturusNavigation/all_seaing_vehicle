@@ -15,6 +15,7 @@ install(PROGRAMS
     ${PROJECT_NAME}/roboboat/entry_gates.py
     ${PROJECT_NAME}/roboboat/follow_buoy_path.py
     ${PROJECT_NAME}/roboboat/follow_buoy_pid.py
+    ${PROJECT_NAME}/roboboat/follow_buoy_sweep.py
     ${PROJECT_NAME}/roboboat/run_tasks.py
     ${PROJECT_NAME}/roboboat/task_init.py
     ${PROJECT_NAME}/roboboat/docking.py
