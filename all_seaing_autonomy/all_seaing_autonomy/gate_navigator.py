@@ -113,6 +113,10 @@ class GateNavigatorConfig:
     sweep_period: float = 16.0
     late_sweep_dist: float = 10.0  # no gate 2 this far past gate 1: look left and right while going on
     position_loss_wait: float = 4.0  # wait this long for a lost position, then go on with dead reckoning
+    # With only a front camera, gate 1 can be out of view while gate 2 is in view. Then look left and right before
+    # going to a first gate that is farther away than this (gate 2 is at least 9 m from the start).
+    look_around_first: bool = False
+    sure_first_gate_dist: float = 6.5
     no_detection_wait: float = 14.0  # without a gate 1 this long, go straight ahead
     blind_first_gate_dist: float = 10.0  # going straight, assume gate 1 is behind after this distance
     search_distance: float = 34.0  # stop this far past gate 1 if there is no gate 2
@@ -544,10 +548,10 @@ class GateNavigator:
 
     # ---------------------------------------------------------------- choosing gates
 
-    def _pairs(self, direction, uncolored_range=None):
+    def _pairs(self, direction, uncolored_range=None, unsure=False):
         """
         Every pair of trusted buoys that can be a gate when travelling in a direction. uncolored_range: replaces
-        the parameter.
+        the parameter. unsure: also pairs whose colors don't fit and that need more evidence.
         """
         cfg = self.cfg
         buoys = self.memory.trusted()
@@ -570,7 +574,7 @@ class GateNavigator:
                     continue  # seen edge-on or from behind
                 # colors that don't fit need more evidence, unless there has been nothing better for a while
                 stuck = self.state == NavState.FIND_GATE_1 and self.t - self.state_time > 0.6 * cfg.no_detection_wait
-                if cost >= 1.0 and not stuck and not (self._real(a) and self._real(b)):
+                if cost >= 1.0 and not (stuck or unsure) and not (self._real(a) and self._real(b)):
                     continue
                 if cost >= 1.0 and np.linalg.norm(gate.center - self.pos) > (uncolored_range or cfg.uncolored_range):
                     continue
@@ -600,6 +604,11 @@ class GateNavigator:
                    and (b.pos - self.pos) @ ahead > 0.4 * dist(b.pos)]
         single = min(singles, key=lambda b: dist(b.pos), default=None)
         if single is not None and (gate is None or dist(single.pos) < dist(gate.center) - cfg.max_gate_width):
+            # it may be half of a gate whose colors are wrong: moving to its side could hide the other half, so look on
+            if self.state == NavState.FIND_GATE_1 and any(
+                    min(np.linalg.norm(single.pos - p) for p in (g.left, g.right)) < 0.8
+                    for g in self._pairs(ahead, unsure=True)):
+                return gate
             return Gate.from_single(single, ahead, cfg.partial_gate_offset)
         return gate
 
@@ -699,10 +708,14 @@ class GateNavigator:
     def _find_gate_1(self, dt):
         cfg = self.cfg
         gate = self._first_gate()
+        waited = self.t - self.state_time
+        if cfg.look_around_first and waited < cfg.sweep_period and gate is not None \
+                and np.linalg.norm(gate.center - self.pos) > cfg.sure_first_gate_dist:
+            angle = math.radians(cfg.sweep_angle) * math.sin(2 * math.pi * waited / cfg.sweep_period)
+            return self._hold(self.hold_point, self.start_line.heading + angle, dt)
         if self._confirm(gate):
             self._target(gate, NavState.GATE_1)
             return self._go_through_gate(dt)
-        waited = self.t - self.state_time
         if waited < cfg.no_detection_wait:
             return self._hold(self.hold_point, self.start_line.heading + self._sweep(waited), dt)
         # nothing to see: go straight ahead, and take it from there

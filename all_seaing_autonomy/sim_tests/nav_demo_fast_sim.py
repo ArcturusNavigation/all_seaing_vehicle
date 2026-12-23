@@ -251,7 +251,9 @@ class Sensors:
 def simulate(course, seed, overrides=None, log=None, faults=()):
     rng = np.random.default_rng([seed, 1])
     cond = random_conditions(rng, faults)
-    nav = GateNavigator(GateNavigatorConfig(**(overrides or {})), log=log)
+    config = GateNavigatorConfig(**(overrides or {}))
+    config.look_around_first = cond.fov < math.radians(120)  # nav_demo.py: only one camera
+    nav = GateNavigator(config, log=log)
     boat, sensors = Boat(course.start_pose(), cond, rng), Sensors(course, cond, rng)
     hull_offset = rng.choice([-1, 1]) * math.radians(6) * rng.uniform(0.3, 1) if "sensor_yaw" in faults else 0.0
     history = deque()

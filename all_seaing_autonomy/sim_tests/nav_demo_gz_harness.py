@@ -122,6 +122,7 @@ def drive(course, fault, rng, world_name, verbose):
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.node import Node
     from rclpy.parameter import Parameter
+    from std_msgs.msg import Float64
 
     from all_seaing_interfaces.action import Task
     from all_seaing_interfaces.msg import Heartbeat, LabeledBoundingBox2D, LabeledBoundingBox2DArray
@@ -138,7 +139,7 @@ def drive(course, fault, rng, world_name, verbose):
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     state = {"pose": None, "auto": False, "boxes": 0, "last_twist": Twist(), "frozen": 0.0, "blackout": 0.0,
-             "next_box": 0.0, "hidden": [0.0] * 4}
+             "next_box": 0.0, "hidden": [0.0] * 4, "commands": 0, "thrusts": 0}
     trajectory, box_queue = [], []
     buoys = course.buoys()
     bad = int(rng.integers(4))
@@ -217,8 +218,12 @@ def drive(course, fault, rng, world_name, verbose):
                                                           min_y=int(360 - r), max_y=int(360 + r)))
         box_queue.append((t + (0.4 if fault == "slow_perception" else 0.05), out))
 
+    def thrust_callback(msg):
+        state["thrusts"] += abs(msg.data) > 50.0
+
     def command_callback(msg):
         t = now()
+        state["commands"] += abs(msg.linear.x) + abs(msg.linear.y) > 0.1
         if fault == "command_loss" and t > state["frozen"] + 2.0 and rng.random() < 0.08 / 30:
             state["frozen"] = t + rng.uniform(0.5, 1.5)
         if t > state["frozen"]:
@@ -241,6 +246,7 @@ def drive(course, fault, rng, world_name, verbose):
     node.create_subscription(TFMessage, truth_topic, truth_callback, 10)
     node.create_subscription(LabeledBoundingBox2DArray, "bounding_boxes", boxes_callback, 10)
     node.create_subscription(Twist, "cmd_vel_ideal", command_callback, 10)
+    node.create_subscription(Float64, "wamv/thrusters/front_right/thrust", thrust_callback, 10)
     node.create_timer(0.03, tick)
     node.create_timer(0.5, lambda: heartbeat_pub.publish(Heartbeat(in_teleop=not state["auto"], e_stopped=False)))
     client = ActionClient(node, Task, "nav_demo")
@@ -289,6 +295,10 @@ def drive(course, fault, rng, world_name, verbose):
         if moved > 0.5:
             result["passed"] = False
             result["reasons"].append("moved while in teleop")
+        if state["commands"] > 100 and max(math.dist(trajectory[0][1:3], p[1:3]) for p in trajectory) < 1.2:
+            # not the task's fault: a link between the nodes or to Gazebo is missing. Not a valid test.
+            result["passed"], result["invalid"] = False, True
+            result["reasons"] = [f"simulator: {state['commands']} commands, {state['thrusts']} thrusts, boat did not move"]
         result["real_time_factor"] = round(rtf, 2)
         result["trajectory"] = [[round(float(v), 2) for v in p] for p in trajectory[::15]]
         return result

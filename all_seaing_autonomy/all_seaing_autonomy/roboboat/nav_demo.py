@@ -26,7 +26,7 @@ Usage:        ros2 launch all_seaing_bringup nav_demo.launch.py
 import math
 import threading
 import time
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import numpy as np
 import rclpy
@@ -93,6 +93,7 @@ class NavDemo(TaskServerBase):
         self.config = GateNavigatorConfig(**config)
 
         self.lock = threading.Lock()
+        self.seen_cameras = set()  # that have sent boxes
         self.new_boxes = []  # (camera, message) since the last tick
         self.camera_info = {}
         self.camera_tf = {}  # camera frame -> 4x4 matrix to the robot frame
@@ -119,6 +120,7 @@ class NavDemo(TaskServerBase):
 
     def boxes_callback(self, camera, msg):
         self.status.count(f"boxes/{camera}", len(msg.boxes))
+        self.seen_cameras.add(camera)
         with self.lock:
             self.new_boxes.append((camera, msg))
             del self.new_boxes[:-10]
@@ -217,9 +219,13 @@ class NavDemo(TaskServerBase):
             f, self.robot_frame_id, rclpy.time.Time())), None)
         if self.pose_frame is None:
             self.get_logger().warn(f"No transform from any of {self.pose_frames}: dead reckoning")
-        self.log_event("INFO", "nav_demo_start", pose_frame=self.pose_frame, cameras=list(self.camera_info),
+        self.log_event("INFO", "nav_demo_start", pose_frame=self.pose_frame, cameras=list(self.seen_cameras),
                        lidar=self.points is not None)
-        self.nav = GateNavigator(self.config, log=self.log_decision)
+        # with a single camera gate 1 can be out of view although gate 2 is in view
+        config = self.config
+        if len(self.seen_cameras) < 2:
+            config = replace(config, look_around_first=True)
+        self.nav = GateNavigator(config, log=self.log_decision)
         self.state = self.nav.state
         self.was_autonomous = None
         self.last_log = None
