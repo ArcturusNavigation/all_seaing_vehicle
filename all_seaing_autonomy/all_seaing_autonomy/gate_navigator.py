@@ -53,6 +53,7 @@ class GateNavigatorConfig:
     # what counts as a gate [m, deg]; the demo has 6-10 ft wide gates, 25-100 ft apart
     min_gate_width: float = 1.4
     max_gate_width: float = 3.6
+    min_same_color_dist: float = 2.0  # buoys of the same color are never closer: the older one was seen wrong
     min_gate_spacing: float = 5.5
     max_gate_spacing: float = 34.0
     max_gate_angle: float = 60.0  # between the direction of travel and the gate's direction
@@ -161,7 +162,7 @@ class BuoyTrack:
     def __init__(self, pos, cov, t):
         self.pos, self.cov = pos, cov
         self.votes = {"red": 0, "green": 0, None: 0}
-        self.last_seen = t
+        self.first_seen = self.last_seen = t
         self.last_image = 0
         self.close_views = deque(maxlen=100)  # was it detected in the last images from nearby? see BuoyMemory
         self.close_misses = 0  # since the last time it was
@@ -271,6 +272,11 @@ class BuoyMemory:
                 and track.sightings < self.cfg.min_sightings:
             return True
         if track.close_misses > self.cfg.max_close_misses:
+            return True
+        # found again somewhere else: there are no two buoys of the same color this close to each other
+        if track.color is not None and any(
+                b.color == track.color and b.first_seen > track.last_seen and b.sightings >= self.cfg.min_sightings
+                and np.linalg.norm(b.pos - track.pos) < self.cfg.min_same_color_dist for b in self.tracks):
             return True
         near = 0.8 * self.cfg.min_gate_width
         return any(b is not track and np.linalg.norm(b.pos - track.pos) < near
@@ -690,6 +696,12 @@ class GateNavigator:
         gone = gate.single is None and any(
             all(np.linalg.norm(b.pos - p) > 1.0 for b in self.memory.trusted()) for p in (gate.left, gate.right))
         if gone and not committed:
+            # one of its buoys turned out to be somewhere else: go on with the same gate at its right place
+            moved = [g for g in self._pairs(reference) if g.cost <= gate.cost and np.linalg.norm(g.center - gate.center) < 1.5
+                     and min(np.linalg.norm(g.left - gate.left), np.linalg.norm(g.right - gate.right)) < 0.6]
+            if moved:
+                self.lost_since = None
+                return self._target(min(moved, key=lambda g: g.cost))
             self.lost_since = self.t if self.lost_since is None else self.lost_since
             if self.t - self.lost_since > cfg.target_lost_time:  # its buoys were moved or forgotten: choose again
                 self._set_state(NavState.FIND_GATE_1 if self.state == NavState.GATE_1 else NavState.FIND_GATE_2)
