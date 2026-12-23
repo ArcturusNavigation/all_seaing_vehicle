@@ -564,9 +564,10 @@ class GateNavigator:
             for b in buoys[i + 1:]:
                 # far away the width is uncertain
                 slack = min(1.0, 0.7 * math.sqrt(max(np.linalg.eigvalsh(a.cov + b.cov))))
-                # before gate 1 the size of the buoys, and with it every distance, may be wrong
+                # the size of the buoys, and with it every distance, may be wrong (passing gate 1 can correct it)
                 colored = {a.color, b.color} == {"red", "green"}
-                min_width = cfg.min_gate_width * (0.75 if self.gate1 is None and colored else 1.0)
+                narrow_ok = colored and (self.gate1 is None or (self._real(a) and self._real(b)))
+                min_width = cfg.min_gate_width * (0.75 if narrow_ok else 1.0)
                 if not min_width <= np.linalg.norm(a.pos - b.pos) <= cfg.max_gate_width + slack:
                     continue
                 left, right = (a, b) if Gate(a.pos, b.pos).dir @ direction > 0 else (b, a)

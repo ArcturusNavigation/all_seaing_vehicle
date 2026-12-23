@@ -65,7 +65,7 @@ def make_run(kind, seed):
     return random_course(rng), kind  # a fault's name
 
 
-def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False):
+def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False, lidar=False):
     """Start the simulation, do one demo run and return its result."""
     course, fault = make_run(kind, seed)
     rng = np.random.default_rng([seed, 8])
@@ -82,7 +82,8 @@ def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False):
     log = open(folder / "launch.log", "w")
     sim = subprocess.Popen(
         ["ros2", "launch", "all_seaing_bringup", "nav_demo_sim.launch.py", f"world:={world}", f"params:={params}",
-         "harness:=true", "launch_rviz:=false", f"no_gui:={'false' if gui else 'true'}"],
+         "harness:=true", "launch_rviz:=false", f"no_gui:={'false' if gui else 'true'}",
+         f"lidar:={'true' if lidar else 'false'}"],
         env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     os.environ.update(env)
     try:
@@ -322,12 +323,14 @@ def main():
     parser.add_argument("--one", help="<kind>:<seed>: only this run, in this process")
     parser.add_argument("--gui", action="store_true", help="with --one: show Gazebo")
     parser.add_argument("--keep", action="store_true", help="with --one: keep the logs of a passed run too")
+    parser.add_argument("--lidar", action="store_true", help="simulate the LiDAR too: obstacle avoidance, as on the boat")
     parser.add_argument("--result", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.one:
         kind, seed = args.one.rsplit(":", 1)
-        result = run_one(kind, int(seed), args.workdir, args.domain, args.gui, verbose=args.result is None, keep=args.keep)
+        result = run_one(kind, int(seed), args.workdir, args.domain, args.gui, verbose=args.result is None, keep=args.keep,
+                         lidar=args.lidar)
         if args.result:
             Path(args.result).write_text(json.dumps(result))
         else:
@@ -354,7 +357,7 @@ def main():
         path = Path(args.workdir) / f"nav_demo_result_{domain}.json"
         path.unlink(missing_ok=True)
         subprocess.run([sys.executable, __file__, "--one", f"{job[0]}:{job[1]}", "--workdir", args.workdir, "--domain", str(domain),
-                        "--result", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        "--result", str(path)] + (["--lidar"] if args.lidar else []), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = json.loads(path.read_text()) if path.exists() else \
             {"passed": False, "reasons": ["the harness crashed"], "kind": job[0], "seed": job[1], "fault": "?"}
         with lock:
