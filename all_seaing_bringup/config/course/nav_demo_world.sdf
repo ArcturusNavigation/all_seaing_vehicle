@@ -1,0 +1,43 @@
+<?xml version="1.0"?>
+<sdf version="1.9"><world name="nav_demo_world">
+<physics name="4ms" type="dart"><max_step_size>0.004</max_step_size><real_time_factor>1.0</real_time_factor></physics>
+<plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+<plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+<plugin filename="gz-sim-imu-system" name="gz::sim::systems::Imu"/>
+<plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+<plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+<plugin filename="gz-sim-navsat-system" name="gz::sim::systems::NavSat"/>
+<plugin filename="gz-sim-forcetorque-system" name="gz::sim::systems::ForceTorque"/>
+<plugin filename="gz-sim-magnetometer-system" name="gz::sim::systems::Magnetometer"/>
+<plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors"><render_engine>ogre2</render_engine></plugin>
+<scene><sky></sky><grid>false</grid><ambient>1 1 1</ambient><background>0.8 0.8 0.8</background></scene>
+<spherical_coordinates><surface_model>EARTH_WGS84</surface_model><world_frame_orientation>ENU</world_frame_orientation>
+<latitude_deg>-33.724223</latitude_deg><longitude_deg>150.679736</longitude_deg><elevation>0</elevation>
+<heading_deg>0</heading_deg></spherical_coordinates>
+<light type="directional" name="sun"><cast_shadows>true</cast_shadows><pose>0 0 10 0 0 0</pose><diffuse>0.8 0.8 0.8 1</diffuse>
+<specular>0.2 0.2 0.2 1</specular><direction>-0.5 0.1 -0.9</direction></light>
+<include><name>Coast Waves</name><uri>coast_waves</uri></include>
+<model name="red_buoy_0"><static>true</static><pose>-527.013 171.542 0.3 0 0 0</pose>
+<link name="link"><collision name="c"><geometry><sphere><radius>0.405</radius></sphere></geometry></collision><visual name="v"><geometry><sphere><radius>0.405</radius></sphere></geometry>
+<material><ambient>0.9 0.02 0.02 1</ambient><diffuse>0.9 0.02 0.02 1</diffuse><emissive>0.9 0.02 0.02 1</emissive></material></visual></link></model>
+<model name="green_buoy_1"><static>true</static><pose>-521.886 167.579 0.3 0 0 0</pose>
+<link name="link"><collision name="c"><geometry><sphere><radius>0.405</radius></sphere></geometry></collision><visual name="v"><geometry><sphere><radius>0.405</radius></sphere></geometry>
+<material><ambient>0.02 0.6 0.1 1</ambient><diffuse>0.02 0.6 0.1 1</diffuse><emissive>0.02 0.6 0.1 1</emissive></material></visual></link></model>
+<model name="red_buoy_2"><static>true</static><pose>-510.862 198.977 0.3 0 0 0</pose>
+<link name="link"><collision name="c"><geometry><sphere><radius>0.405</radius></sphere></geometry></collision><visual name="v"><geometry><sphere><radius>0.405</radius></sphere></geometry>
+<material><ambient>0.9 0.02 0.02 1</ambient><diffuse>0.9 0.02 0.02 1</diffuse><emissive>0.9 0.02 0.02 1</emissive></material></visual></link></model>
+<model name="green_buoy_3"><static>true</static><pose>-505.125 195.965 0.3 0 0 0</pose>
+<link name="link"><collision name="c"><geometry><sphere><radius>0.405</radius></sphere></geometry></collision><visual name="v"><geometry><sphere><radius>0.405</radius></sphere></geometry>
+<material><ambient>0.02 0.6 0.1 1</ambient><diffuse>0.02 0.6 0.1 1</diffuse><emissive>0.02 0.6 0.1 1</emissive></material></visual></link></model>
+<plugin filename="libUSVWind.so" name="vrx::USVWind"><wind_obj><name>wamv</name><link_name>wamv/base_link</link_name>
+<coeff_vector>.5 .5 .33</coeff_vector></wind_obj><wind_direction>0.0</wind_direction>
+<wind_mean_velocity>1.00</wind_mean_velocity><var_wind_gain_constants>1.0</var_wind_gain_constants>
+<var_wind_time_constants>2</var_wind_time_constants><random_seed>19</random_seed><update_rate>10</update_rate>
+<topic_wind_speed>/vrx/debug/wind/speed</topic_wind_speed><topic_wind_direction>/vrx/debug/wind/direction</topic_wind_direction></plugin>
+<plugin filename="libPublisherPlugin.so" name="vrx::PublisherPlugin">
+<message type="gz.msgs.Param" topic="/vrx/wavefield/parameters" every="2.0">params { key: "direction" value { type: DOUBLE double_value: 0.0 } }
+params { key: "gain" value { type: DOUBLE double_value: 0.1 } }
+params { key: "period" value { type: DOUBLE double_value: 2.0 } }
+params { key: "steepness" value { type: DOUBLE double_value: 0.0 } }
+</message></plugin>
+</world></sdf>

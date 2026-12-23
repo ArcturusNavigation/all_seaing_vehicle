@@ -25,6 +25,7 @@ install(PROGRAMS
     ${PROJECT_NAME}/roboboat/return_home.py
     ${PROJECT_NAME}/roboboat/harbor_alert.py
     ${PROJECT_NAME}/roboboat/harbor_manual.py
+    ${PROJECT_NAME}/roboboat/nav_demo.py
     DESTINATION lib/${PROJECT_NAME}
 )
 
