@@ -117,6 +117,7 @@ class GateNavigatorConfig:
     blind_first_gate_dist: float = 10.0  # going straight, assume gate 1 is behind after this distance
     search_distance: float = 34.0  # stop this far past gate 1 if there is no gate 2
     blocked_time: float = 8.0  # going straight without getting 0.5 m further (wall) for this long: stop
+    target_lost_time: float = 3.0  # choose again if the buoys of the target gate are gone this long
     partial_gate_wait: float = 10.0  # wait for the second buoy of a gate this long, then decide
     partial_gate_offset: float = 0.95  # center of a gate from its only visible buoy (fits 6 to 10 ft gates)
     task_timeout: float = 240.0
@@ -293,20 +294,46 @@ class BuoyMemory:
         """
         The assumed buoy size may be wrong, and with it every range. Call after passing between the buoys at
         these positions: the bearings alone then give their true place, and so the scale of the ranges.
+        Corrects the tracks too. Returns the true places, None for a buoy where the bearings don't suffice.
         """
-        ratios = []
+        gate_tracks = {}  # index in positions -> track
         for track in self.tracks:
-            if len(track.samples) < 10 or min(np.linalg.norm(track.pos - p) for p in positions) > 0.5:
-                continue
-            origins = np.array([o for o, _, _ in track.samples])
+            apart = [np.linalg.norm(track.pos - p) for p in positions]
+            if len(track.samples) >= 10 and min(apart) < 0.7:
+                gate_tracks[int(np.argmin(apart))] = track
+
+        def fit(track, across_weight, along_weight):
+            """Place that fits the bearings (across) and the ranges (along the line of sight) best."""
+            rows, values = [], []
+            for origin, d, measured in track.samples:
+                dist = max(measured / self.range_scale, 1.0)
+                normal = np.array([-d[1], d[0]])
+                rows += [across_weight / dist * normal, along_weight / dist * d]
+                values += [rows[-2] @ origin, along_weight / dist * (d @ origin + dist)]
+            return np.linalg.lstsq(np.array(rows), np.array(values), rcond=None)[0]
+
+        old_scale, ratios = self.range_scale, []
+        for track in gate_tracks.values():
             across = np.array([[-d[1], d[0]] for _, d, _ in track.samples])
-            if np.linalg.eigvalsh(across.T @ across / len(across))[0] < 0.01:
+            spread = np.linalg.eigvalsh(across.T @ across / len(across))[0]
+            if spread < 0.01:
                 continue  # all seen from the same direction
-            place = np.linalg.lstsq(across, np.sum(across * origins, axis=1), rcond=None)[0]
-            dists = np.linalg.norm(place - origins, axis=1)
-            ratios += [m / d for (_, _, m), d in zip(track.samples, dists) if d > 1.5]
+            dists = np.linalg.norm(fit(track, 1.0, 0.0) - np.array([o for o, _, _ in track.samples]), axis=1)
+            ratios += [(m / d, spread) for (_, _, m), d in zip(track.samples, dists) if d > 1.5]
         if len(ratios) >= 10:
-            self.range_scale = float(np.clip(np.median(ratios), 0.6, 1.6))
+            reliable = [r for r, spread in ratios if spread > 0.5 * max(s for _, s in ratios)]
+            self.range_scale = float(np.clip(np.median(reliable), 0.6, 1.6))
+        places = [None] * len(positions)
+        for i, track in gate_tracks.items():
+            place = fit(track, 1.0, 0.2)
+            if np.linalg.norm(place - track.pos) < 1.2:
+                places[i] = track.pos = place
+        for track in self.tracks:  # those seen further ahead were placed with the old scale
+            if abs(self.range_scale / old_scale - 1.0) > 0.05 and not any(track.pos is p for p in places):
+                recent = track.samples[-20:]
+                track.pos = np.mean([o + m / self.range_scale * d for o, d, m in recent], axis=0)
+                track.cov = track.cov + 0.25 * np.eye(2)
+        return places
 
     def trusted(self):
         return [b for b in self.tracks if b.sightings >= self.cfg.min_sightings
@@ -316,13 +343,14 @@ class BuoyMemory:
 class Gate:
     """Gate geometry from its left (red) and right (green) buoy positions."""
 
-    def __init__(self, left, right, cost=0.0, single=None, limits=None):
+    def __init__(self, left, right, cost=0.0, single=None, limits=None, sightings=0):
         self.left, self.right = np.array(left, dtype=float), np.array(right, dtype=float)
         if limits is not None:  # a measured width outside of the rules is a measurement error
             width = float(np.linalg.norm(self.right - self.left))
             grow = (np.clip(width, *limits) / width - 1.0) / 2 * (self.right - self.left)
             self.left, self.right = self.left - grow, self.right + grow
         self.cost = cost  # see BuoyTrack.color_cost; sum of both buoys
+        self.sightings = sightings  # of the buoy seen less often
         self.single = single  # the track if only one buoy of the gate is known
         self.center = (self.left + self.right) / 2
         self.width = float(np.linalg.norm(self.right - self.left))
@@ -386,6 +414,7 @@ class GateNavigator:
         self.candidate = None
         self.candidate_since = None
         self.partial_since = None
+        self.lost_since = None
         self.fix = None  # (time, pose) of the last new position
         self.position_known = False
         self.drift = np.zeros(2)  # velocity error of the dead reckoning
@@ -500,7 +529,7 @@ class GateNavigator:
         self.log("nav_demo_state", state=state.name, previous=self.state.name, reason=self.reason)
         self.state = state
         self.state_time = self.t
-        self.candidate = self.candidate_since = self.partial_since = self.blocked_since = None
+        self.candidate = self.candidate_since = self.partial_since = self.blocked_since = self.lost_since = None
         self.prev_along = None
         self.inside_opening = False
         self.lateral_pid.reset()
@@ -534,7 +563,7 @@ class GateNavigator:
                     continue
                 left, right = (a, b) if Gate(a.pos, b.pos).dir @ direction > 0 else (b, a)
                 cost = left.color_cost("red") + right.color_cost("green")
-                gate = Gate(left.pos, right.pos, cost, limits=cfg.real_gate_width)
+                gate = Gate(left.pos, right.pos, cost, limits=cfg.real_gate_width, sightings=min(a.sightings, b.sightings))
                 if min(a.sightings, b.sightings) < 0.25 * max(a.sightings, b.sightings):
                     gate.cost += 0.5  # one of them may be a false detection
                 if gate.dir @ direction < math.cos(math.radians(cfg.max_gate_angle)) or cost >= 3.0:
@@ -591,9 +620,15 @@ class GateNavigator:
         plausible = self._second_gate_plausible
         gates = [g for g in self._pairs(g1.dir) if plausible(g.center)]
         if gates:
+            # a pair seen far less often than another one farther away is made of false detections
+            best = max(g.sightings for g in gates if g.cost == min(h.cost for h in gates))
+            gates = [g for g in gates if g.sightings > 0.2 * best]
             return min(gates, key=lambda g: dist(g.center) + 6.0 * g.cost)
-        single = min((b for b in self._singles() if plausible(b.pos)), key=lambda b: dist(b.pos), default=None)
-        return None if single is None else Gate.from_single(single, g1.dir, cfg.partial_gate_offset)
+        # a single buoy beside or behind the boat was passed already; only one that is the target now can be there
+        searching = self.state == NavState.FIND_GATE_2
+        singles = [Gate.from_single(b, g1.dir, cfg.partial_gate_offset) for b in self._singles() if plausible(b.pos)]
+        singles = [g for g in singles if not searching or g.coords(self.pos)[0] < -cfg.hull_front - 0.5]
+        return min(singles, key=lambda g: dist(g.single.pos), default=None)
 
     def _same(self, a, b):
         # estimates of a far gate still move
@@ -638,6 +673,15 @@ class GateNavigator:
                 if nearest.color is not None and np.linalg.norm(nearest.pos - gate.single.pos) < 0.5 * cfg.min_gate_width + 0.3:
                     gate.single = nearest
             self.gate = Gate.from_single(gate.single, reference, cfg.partial_gate_offset)
+        gone = gate.single is None and any(
+            all(np.linalg.norm(b.pos - p) > 1.0 for b in self.memory.trusted()) for p in (gate.left, gate.right))
+        if gone and not committed:
+            self.lost_since = self.t if self.lost_since is None else self.lost_since
+            if self.t - self.lost_since > cfg.target_lost_time:  # its buoys were moved or forgotten: choose again
+                self._set_state(NavState.FIND_GATE_1 if self.state == NavState.GATE_1 else NavState.FIND_GATE_2)
+                return
+        else:
+            self.lost_since = None
         if committed and gate.single is None:
             return
         new = self._first_gate() if self.state == NavState.GATE_1 else self._second_gate()
@@ -697,6 +741,8 @@ class GateNavigator:
     def _go_through_gate(self, dt):
         cfg = self.cfg
         self._refresh_gate()
+        if self.state in (NavState.FIND_GATE_1, NavState.FIND_GATE_2):  # lost it
+            return self._hold(self.pos, self.gate.heading, dt)
         gate = self.gate
         along, left = gate.coords(self.pos)
         inside = abs(left) < gate.width / 2
@@ -709,7 +755,11 @@ class GateNavigator:
             self.gate1 = self._final_gate(gate)
             self.memory.calibrate_rate([gate.left, gate.right])
             if self.position_known and gate.single is None:
-                self.memory.calibrate_range([gate.left, gate.right])
+                left, right = self.memory.calibrate_range([gate.left, gate.right])
+                if left is not None and right is not None \
+                        and cfg.min_gate_width < np.linalg.norm(left - right) < cfg.max_gate_width \
+                        and Gate(left, right).dir @ gate.dir > 0.7:
+                    self.gate1 = Gate(left, right, gate.cost)  # its direction is where to look for gate 2
                 self.log("nav_demo_range_scale", scale=round(self.memory.range_scale, 3))
             self._set_state(NavState.FIND_GATE_2)
             return self._find_gate_2(dt)
@@ -775,20 +825,24 @@ class GateNavigator:
         return self._real(self.gate.single)
 
     def _real_gate_ahead(self):
-        """The last gate was only a single buoy, and now there is a complete one ahead: that was the wrong one."""
+        """There is a better gate ahead than the one just passed as the last one: that was a false detection."""
         passed = self.gate
-        if self.reason or passed is None or passed.single is None or self.gate1 is None:
+        if self.reason or passed is None or self.gate1 is None:
             return False
+        used = [passed.single.pos] if passed.single is not None else [passed.left, passed.right]
         for gate in self._pairs(self.gate1.dir, uncolored_range=self.cfg.second_try_range):
-            if gate.cost < 1.5 and gate.coords(self.pos)[0] < -1.0 and self._second_gate_plausible(gate.center) \
-                    and min(np.linalg.norm(b - passed.single.pos) for b in (gate.left, gate.right)) > 1.0:
+            if gate.coords(self.pos)[0] < -1.0 and self._second_gate_plausible(gate.center) \
+                    and min(np.linalg.norm(b - u) for b in (gate.left, gate.right) for u in used) > 1.0 \
+                    and (gate.cost < 1.5 if passed.single is not None else gate.cost == 0.0
+                         and gate.sightings > 1.5 * passed.sightings):
                 return True
         return False
 
     def _stop(self, dt):
         if self._real_gate_ahead():
-            self.log("nav_demo_buoy_ignored", position=rounded(self.gate.single.pos))
-            self.ignored.append(self.gate.single)
+            self.log("nav_demo_gate_was_false", center=rounded(self.gate.center))
+            if self.gate.single is not None:
+                self.ignored.append(self.gate.single)
             self._set_state(NavState.FIND_GATE_2)
             return self._find_gate_2(dt)
         if np.linalg.norm(self.velocity) > 0.12:
