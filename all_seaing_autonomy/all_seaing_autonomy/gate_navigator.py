@@ -56,6 +56,7 @@ class GateNavigatorConfig:
     min_gate_spacing: float = 5.5
     max_gate_spacing: float = 34.0
     max_gate_angle: float = 60.0  # between the direction of travel and the gate's direction
+    unsure_gate_angle: float = 20.0  # added to max_gate_angle for gate 2 if only one buoy of gate 1 was seen
     max_gate_bearing: float = 45.0  # between gate 1's direction and the line from gate 1 to gate 2
     max_first_gate_dist: float = 15.0
     real_gate_width: tuple = (1.83, 3.05)  # smallest and largest width in the rules; corrects the measured one
@@ -556,6 +557,9 @@ class GateNavigator:
         cfg = self.cfg
         buoys = self.memory.trusted()
         gates = []
+        max_angle = cfg.max_gate_angle
+        if self.gate1 is not None and self.gate1.cost >= 5.0:  # from a single buoy, or assumed: direction is a guess
+            max_angle += cfg.unsure_gate_angle
         for i, a in enumerate(buoys):
             for b in buoys[i + 1:]:
                 # far away the width is uncertain
@@ -570,7 +574,7 @@ class GateNavigator:
                 gate = Gate(left.pos, right.pos, cost, limits=cfg.real_gate_width, sightings=min(a.sightings, b.sightings))
                 if min(a.sightings, b.sightings) < 0.25 * max(a.sightings, b.sightings):
                     gate.cost += 0.5  # one of them may be a false detection
-                if gate.dir @ direction < math.cos(math.radians(cfg.max_gate_angle)) or cost >= 3.0:
+                if gate.dir @ direction < math.cos(math.radians(max_angle)) or cost >= 3.0:
                     continue  # seen edge-on or from behind
                 # colors that don't fit need more evidence, unless there has been nothing better for a while
                 stuck = self.state == NavState.FIND_GATE_1 and self.t - self.state_time > 0.6 * cfg.no_detection_wait

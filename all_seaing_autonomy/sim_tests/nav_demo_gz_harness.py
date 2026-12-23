@@ -332,7 +332,8 @@ def main():
             Path(args.result).write_text(json.dumps(result))
         else:
             print(json.dumps({k: v for k, v in result.items() if k != "trajectory"}, indent=1))
-        sys.exit(0 if result["passed"] else 1)
+        sys.stdout.flush()
+        os._exit(0 if result["passed"] else 1)  # rclpy's threads can hang a normal exit
 
     n_edge = len(edge_courses())
     jobs = [("random", args.seed + i) for i in range(args.runs)]
