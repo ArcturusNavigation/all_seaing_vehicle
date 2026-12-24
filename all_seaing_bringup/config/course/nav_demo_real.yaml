@@ -6,19 +6,15 @@
     red_labels: [red_buoy, red_circle, red_pole_buoy, red_racquet_ball]  # names in all_label_mappings.yaml
     green_labels: [green_buoy, green_circle, green_pole_buoy]
     other_labels: [yellow_buoy, black_buoy]  # buoys whose color YOLO got wrong (red under glare, green in shade)
-    buoy_height: 0.3  # visible height [m]; +-30 % is fine, it is corrected on the way through gate 1
+    buoy_height: 0.3  # visible height above the water [m]: what the box covers
     buoy_aspect: 1.0  # width / height
-    hull_front: 0.5  # from base_link [m]
-    hull_rear: 1.0
-    hull_half_width: 0.5
+    clear_dist: 2.0  # a gate this far behind base_link is passed [m]: more than the stern
     search_distance: 34.0  # without a gate 2, stop this far past gate 1 [m]: not more than the pool allows
     # ---- speeds [m/s] ----
-    cruise_speed: 0.9
-    gate_speed: 0.6
-    search_speed: 0.6
+    speed: 0.5  # towards and through a gate
+    search_speed: 0.8  # without a gate
     # ---- same as xdrive_controller's in vehicle.launch.py ----
     drag_constants: [50.0, 50.0, 200.0]
     # ---- inputs ----
-    pose_frames: [odom_rf2o, map]  # LiDAR odometry (vehicle.launch.py, indoors); SLAM's map if there is none
-    global_frame_id: odom_rf2o  # only for the poses in the run logs
-    use_lidar: true  # don't run into obstacles the LiDAR sees; buoys are found with the cameras only
+    use_gyro: true  # yaw rate of the Pixhawk's IMU
+    global_frame_id: base_link  # everything is relative to the boat

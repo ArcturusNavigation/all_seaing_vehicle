@@ -8,9 +8,8 @@ What is simulated, with new random values each run (see Conditions):
   xdrive_controller.py (vehicle.launch.py parameters), motors updated at 7 Hz as in
   thrust_commander.py, actuation delay, ESC deadband, wrong drag constants, uneven thrusters, current.
 - Camera boxes as bearing + range from the box size: limited view and range, missed frames, blackouts, noise,
-  wrong or unknown colors, ghosts, wrong assumed buoy size, latency. Half of the runs have no LiDAR at all;
-  the others give LiDAR outline points (buoys and pool walls) for obstacle avoidance.
-- SLAM: pose noise, drift and jumps.
+  wrong or unknown colors, ghosts, wrong assumed buoy size, latency.
+- Gyro: noise and bias. There is no position: the guidance doesn't use any.
 - Persistent faults (FAULTS), on top of the random conditions, for the whole run: --faults picks how many
   runs get one or two of them.
 - "blind" runs: no detections at all, on courses that are straight ahead. The boat should go straight,
@@ -35,7 +34,7 @@ import yaml
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from nav_demo_course import Course, edge_courses, random_course, score
 
-from all_seaing_autonomy.gate_navigator import GateNavigator, GateNavigatorConfig, NavState
+from all_seaing_autonomy.gate_navigator import GateNavigator, GateNavigatorConfig
 
 DT = 1 / 60
 CONTROL_EVERY = 2  # 30 Hz task loop
@@ -63,13 +62,9 @@ class Conditions:
     range_scale: float  # measured / real range: the assumed buoy size is off
     range_noise: float  # fraction of the range
     bearing_noise: float
-    lidar: bool
     wrong_color: float
     ghosts: int  # false camera detections with a color
     blackout_rate: float  # per buoy and second
-    pose_noise: float
-    drift: float  # [m/sqrt(s)]
-    jump_rate: float  # SLAM corrections per second
     latency: float
     faults: list
 
@@ -86,10 +81,9 @@ FAULTS = {
     "strong_current": "0.15 m/s",
     "low_battery": "all thrusters give 45-60 %",
     "command_loss": "motor commands freeze for 0.5-1.5 s now and then",
-    "pose_freeze": "SLAM pose freezes for 1-3 s now and then",
     "wrong_buoy_size": "assumed buoy height is off by 20-30 %",
     "narrow_view": "only the front camera, 80 deg",
-    "no_position": "no SLAM or odometry position for the whole run, only the IMU heading",
+    "no_gyro": "no yaw rate for the whole run",
     "slow_perception": "detections at 2 Hz and 0.4 s old",
 }
 
@@ -109,9 +103,8 @@ def random_conditions(rng, faults):
         detect_prob=rng.uniform(0.4, 0.95),
         range_scale=1 + rng.choice([-1, 1]) * (rng.uniform(0.2, 0.3) if "wrong_buoy_size" in faults else rng.uniform(0, 0.12)),
         range_noise=rng.uniform(0.03, 0.12), bearing_noise=math.radians(rng.uniform(0.2, 1.0)),
-        lidar=bool(rng.random() < 0.5), wrong_color=rng.uniform(0, 0.08), ghosts=int(rng.integers(0, 3)),
-        blackout_rate=rng.uniform(0, 0.06), pose_noise=rng.uniform(0, 0.02),
-        drift=rng.uniform(0, 0.03), jump_rate=rng.uniform(0, 0.05),
+        wrong_color=rng.uniform(0, 0.08), ghosts=int(rng.integers(0, 3)),
+        blackout_rate=rng.uniform(0, 0.06),
         latency=0.4 if "slow_perception" in faults else rng.uniform(0.03, 0.25), faults=list(faults))
 
 
@@ -158,18 +151,17 @@ class Boat:
 
 
 class Sensors:
-    """Detections relative to the boat and the SLAM pose. self.err is the SLAM frame relative to the truth."""
+    """Detections relative to the boat, and the yaw rate."""
 
     def __init__(self, course, cond, rng):
         self.c, self.rng, self.faults = cond, rng, cond.faults
         self.buoys = course.buoys()
-        self.err = np.zeros(3)
+        self.gyro_bias = rng.normal(0, 0.003)
         self.blackout = [0.0] * len(self.buoys)
         self.all_blackout = 0.0
         self.bad_buoy = int(rng.integers(len(self.buoys)))
         self.bearing_bias = rng.choice([-1, 1]) * math.radians(3) * rng.uniform(0.3, 1) \
             if "camera_bearing" in self.faults else 0.0
-        self.frozen_until, self.frozen_pose = 0.0, None
         end = max(b[1] for b in self.buoys)
 
         # false detections are to the side of the course: they aren't real obstacles for the scoring
@@ -177,50 +169,19 @@ class Sensors:
             return float(rng.uniform(-3, end)), float(rng.choice([-1, 1]) * rng.uniform(5, 9))
 
         self.ghosts = [(str(rng.choice(["red", "green"])), *aside()) for _ in range(cond.ghosts)]
-        # pool walls: 11 m to each side of gate 1's axis and 8 m behind gate 2
-        x = np.arange(-15, end + 8, 0.4)
-        y = np.arange(-11, 11, 0.4)
-        self.wall = np.vstack([np.c_[x, 0 * x + 11], np.c_[x, 0 * x - 11], np.c_[0 * y + end + 8, y]])
 
-    def to_map(self, xy):
-        c, s = math.cos(self.err[2]), math.sin(self.err[2])
-        return np.array([c * xy[0] - s * xy[1], s * xy[0] + c * xy[1]]) + self.err[:2]
-
-    def drift(self, dt, pose):
-        """Odometry error accumulates from the boat's current pose; a jump is a SLAM correction."""
-        step = self.rng.normal(0, 1, 3) * self.c.drift * math.sqrt(dt) * np.array([1, 1, 0.1])
-        if self.rng.random() < self.c.jump_rate * dt:
-            step += np.append(self.rng.normal(0, 0.08, 2), self.rng.normal(0, math.radians(0.7)))
-        before = self.to_map(pose[:2])
-        self.err[2] += step[2]
-        self.err[:2] += before - self.to_map(pose[:2]) + step[:2]
-
-    def pose_estimate(self, t, pose):
-        if "no_position" in self.faults:
-            return None, None, pose[2] + self.err[2] + self.rng.normal(0, 0.01)
-        if "pose_freeze" in self.faults and t > self.frozen_until and self.rng.random() < 0.08 / 30:
-            self.frozen_until = t + self.rng.uniform(1, 3)
-        if t < self.frozen_until:
-            return self.frozen_pose
-        n = self.rng.normal(0, 1, 3) * self.c.pose_noise
-        self.frozen_pose = (*(self.to_map(pose[:2]) + n[:2]), pose[2] + self.err[2] + 0.5 * n[2])
-        return self.frozen_pose
+    def yaw_rate(self, true_rate):
+        """Gyro [rad/s], None if there is none."""
+        return None if "no_gyro" in self.faults else true_rate + self.gyro_bias + self.rng.normal(0, 0.01)
 
     def detect(self, t, pose, dt):
-        """One sensor frame -> (detections, LiDAR points or None), relative to the boat."""
+        """Detections of one image, relative to the boat."""
         c, rng, faults = self.c, self.rng, self.faults
         if rng.random() < 0.05 * dt:
             self.all_blackout = t + rng.uniform(0.5, 2.5)
         R = np.array([[math.cos(pose[2]), -math.sin(pose[2])], [math.sin(pose[2]), math.cos(pose[2])]])
-        points = None
-        if c.lidar:
-            walls = (self.wall - pose[:2]) @ R
-            buoys = (np.array([b[1:] for b in self.buoys]) - pose[:2]) @ R
-            dist = np.linalg.norm(buoys, axis=1, keepdims=True)
-            points = np.vstack([walls, buoys * (1 - 0.15 / dist)])
-            points = points[np.linalg.norm(points, axis=1) < 12] + rng.normal(0, 0.03, 2)
         if t < self.all_blackout or "blind" in faults:
-            return [], points
+            return []
 
         def look(color, x, y, prob):
             p = R.T @ (np.array([x, y]) - pose[:2])
@@ -245,47 +206,46 @@ class Sensors:
             look(color, x, y, c.detect_prob)
         for color, x, y in self.ghosts:
             look(color, x, y, 0.15 * c.detect_prob)
-        return detections, points
+        return detections
 
 
 def simulate(course, seed, overrides=None, log=None, faults=()):
     rng = np.random.default_rng([seed, 1])
     cond = random_conditions(rng, faults)
     config = GateNavigatorConfig(**(overrides or {}))
-    config.look_around_first = cond.fov < math.radians(120)  # nav_demo.py: only one camera
+    config.look_around = cond.fov < math.radians(120)  # nav_demo.py: only one camera
     nav = GateNavigator(config, log=log)
     boat, sensors = Boat(course.start_pose(), cond, rng), Sensors(course, cond, rng)
     hull_offset = rng.choice([-1, 1]) * math.radians(6) * rng.uniform(0.3, 1) if "sensor_yaw" in faults else 0.0
+    def state():
+        return f"{'done' if nav.done else 'gate' if nav.searched == 0 else 'search'}_{nav.gates_passed}"
+
     history = deque()
     trajectory, cmd, states = [], (0, 0, 0), []
-    unknown_latency = rng.uniform(0, 0.1)  # not in the image stamp
     done_at = None
+    age = max(0.0, cond.latency - rng.uniform(0, 0.1))  # from the image stamp, which can be late itself
     frame = 30 if "slow_perception" in faults else 6
     for k in range(int(TIME_LIMIT * 1.05 / DT)):
         t = k * DT
         # the command is relative to the sensors' frame; the thrusters are fixed to the hull
         c, s = math.cos(hull_offset), math.sin(hull_offset)
         boat.step(t, (c * cmd[0] - s * cmd[1], s * cmd[0] + c * cmd[1], cmd[2]))
-        sensors.drift(DT, boat.pose)
         history.append((t, boat.pose.copy()))
         while len(history) > 1 and history[1][0] <= t - cond.latency:
             history.popleft()
         if k % 6 == 0:
             trajectory.append((t, *boat.pose))
-            states.append(nav.state.name)
+            states.append(state())
         if k % CONTROL_EVERY == 0:
-            detections = sensors.detect(t, history[0][1], frame * DT) if k % frame == 0 else (None, None)
-            cmd = nav.update(t, sensors.pose_estimate(t, boat.pose), *detections,
-                             detection_age=max(0.0, cond.latency - unknown_latency))
-        if nav.state in (NavState.DONE, NavState.FAILED):
+            detections = sensors.detect(t, history[0][1], frame * DT) if k % frame == 0 else None
+            cmd = nav.update(t, detections, sensors.yaw_rate(boat.vel[2]), age)
+        if nav.done:
             done_at = done_at or t
             if t > done_at + 2.0:
                 break
     blind = "blind" in faults
-    result = score(course, trajectory, blind or nav.state == NavState.DONE, TIME_LIMIT, 40.0 if blind else 6.0)
-    if nav.reason and not blind:
-        result["reasons"].append(nav.reason)
-    result.update(seed=seed, state=nav.state.name, course=course.to_dict(), conditions=asdict(cond))
+    result = score(course, trajectory, blind or nav.gates_passed == 2, TIME_LIMIT, 40.0 if blind else 6.0)
+    result.update(seed=seed, state=state(), course=course.to_dict(), conditions=asdict(cond))
     return result, trajectory, states
 
 
@@ -297,6 +257,8 @@ def make_run(kind, index, seed, fault_ratio):
                       rng.uniform(2, 4), 0.0, rng.normal(0, 0.005), "blind"), ["blind"]
     if kind.startswith("fault:"):
         return random_course(rng), kind[6:].split("+")
+    if kind == "edge_narrow":  # like Gazebo's only camera
+        return edge_courses()[index], ["narrow_view"]
     course = edge_courses()[index] if kind == "edge" else random_course(rng)
     faults = []
     if rng.random() < fault_ratio:
@@ -333,8 +295,8 @@ def main():
     parser.add_argument("--config", help="nav_demo_real.yaml; default: the defaults in GateNavigatorConfig")
     parser.add_argument("--out", help="write one JSON line per run")
     parser.add_argument("--replay", type=int, help="run only this seed, printing the decisions")
-    parser.add_argument("--kind", default="random", help="with --replay: random, edge, blind or fault:<name>")
-    parser.add_argument("--edge-index", type=int, default=0, help="with --replay --kind edge")
+    parser.add_argument("--kind", default="random", help="with --replay: random, edge, edge_narrow, blind or fault:<name>")
+    parser.add_argument("--edge-index", type=int, default=0, help="with --replay --kind edge or edge_narrow")
     parser.add_argument("--plot", help="with --replay: save a plot here")
     args = parser.parse_args()
     overrides = load_config(args.config)
@@ -364,6 +326,7 @@ def main():
     n_edge = len(edge_courses())
     jobs = [("random", 0, args.seed + i) for i in range(args.runs)]
     jobs += [("edge", i, args.seed + 100000 + r * n_edge + i) for r in range(args.edge) for i in range(n_edge)]
+    jobs += [("edge_narrow", i, args.seed + 150000 + r * n_edge + i) for r in range(args.edge) for i in range(n_edge)]
     jobs += [("blind", 0, args.seed + 200000 + i) for i in range(args.blind)]
     jobs += [("fault:" + f, 0, args.seed + 300000 + i) for f in FAULTS for i in range(args.per_fault)]
     with mp.Pool(args.jobs) as pool:

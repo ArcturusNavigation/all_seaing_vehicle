@@ -46,7 +46,7 @@ FAULTS = {
     "weak_y": "sideways commands act at 60 %",
     "pull": "constant sideways and yaw drift command",
     "command_loss": "commands freeze for 0.5-1.5 s now and then",
-    "no_position": "no odometry at all, only the IMU heading",
+    "no_gyro": "no yaw rate",
     "blind": "no detections at all; both gates are straight ahead",
 }
 
@@ -65,7 +65,7 @@ def make_run(kind, seed):
     return random_course(rng), kind  # a fault's name
 
 
-def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False, lidar=False):
+def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False):
     """Start the simulation, do one demo run and return its result."""
     course, fault = make_run(kind, seed)
     rng = np.random.default_rng([seed, 8])
@@ -75,15 +75,14 @@ def run_one(kind, seed, workdir, domain, gui=False, verbose=False, keep=False, l
     world.write_text(world_sdf(course, name, wind=rng.uniform(0, 2.0), wind_direction=rng.uniform(0, 360)))
     params = folder / "params.yaml"
     params.write_text("/**:\n  ros__parameters:\n    wait_for_auto: true\n"
-                      + ("    pose_frames: [no_frame]\n" if fault == "no_position" else ""))
+                      + ("    use_gyro: false\n" if fault == "no_gyro" else ""))
     env = dict(os.environ, ROS_DOMAIN_ID=str(domain), GZ_PARTITION=f"nav_demo_{domain}", ROS_LOCALHOST_ONLY="1",
                ROS_LOG_DIR=str(folder / "ros"), ARCTURUS_LOG_DIR=str(folder / "logs"),
                ARCTURUS_LOG_BUFFER_DIR=str(folder / "buffer"), TMPDIR=str(folder))
     log = open(folder / "launch.log", "w")
     sim = subprocess.Popen(
         ["ros2", "launch", "all_seaing_bringup", "nav_demo_sim.launch.py", f"world:={world}", f"params:={params}",
-         "harness:=true", "launch_rviz:=false", f"no_gui:={'false' if gui else 'true'}",
-         f"lidar:={'true' if lidar else 'false'}"],
+         "harness:=true", "launch_rviz:=false", f"no_gui:={'false' if gui else 'true'}"],
         env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     os.environ.update(env)
     try:
@@ -269,7 +268,7 @@ def drive(course, fault, rng, world_name, verbose):
             result["reasons"].append(f"pose {state['pose'] is not None}, server {client.server_is_ready()}")
             return result
         start = now()
-        spin_until(lambda: now() > start + 4.0, 30)  # let the boat settle and the EKF start
+        spin_until(lambda: now() > start + 4.0, 30)  # let the boat settle
         say(f"ready after {time.time() - t0:.0f} s, pose {np.round(state['pose'], 2)}, boxes {state['boxes']}")
         goal = client.send_goal_async(Task.Goal())
         spin_until(goal.done, 10)
@@ -323,14 +322,12 @@ def main():
     parser.add_argument("--one", help="<kind>:<seed>: only this run, in this process")
     parser.add_argument("--gui", action="store_true", help="with --one: show Gazebo")
     parser.add_argument("--keep", action="store_true", help="with --one: keep the logs of a passed run too")
-    parser.add_argument("--lidar", action="store_true", help="simulate the LiDAR too: obstacle avoidance, as on the boat")
     parser.add_argument("--result", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.one:
         kind, seed = args.one.rsplit(":", 1)
-        result = run_one(kind, int(seed), args.workdir, args.domain, args.gui, verbose=args.result is None, keep=args.keep,
-                         lidar=args.lidar)
+        result = run_one(kind, int(seed), args.workdir, args.domain, args.gui, verbose=args.result is None, keep=args.keep)
         if args.result:
             Path(args.result).write_text(json.dumps(result))
         else:
@@ -357,7 +354,7 @@ def main():
         path = Path(args.workdir) / f"nav_demo_result_{domain}.json"
         path.unlink(missing_ok=True)
         subprocess.run([sys.executable, __file__, "--one", f"{job[0]}:{job[1]}", "--workdir", args.workdir, "--domain", str(domain),
-                        "--result", str(path)] + (["--lidar"] if args.lidar else []), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        "--result", str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         result = json.loads(path.read_text()) if path.exists() else \
             {"passed": False, "reasons": ["the harness crashed"], "kind": job[0], "seed": job[1], "fault": "?"}
         with lock:
