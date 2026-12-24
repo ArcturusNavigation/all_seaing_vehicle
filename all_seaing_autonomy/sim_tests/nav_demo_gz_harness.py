@@ -47,6 +47,15 @@ FAULTS = {
     "pull": "constant sideways and yaw drift command",
     "command_loss": "commands freeze for 0.5-1.5 s now and then",
     "no_gyro": "no yaw rate",
+    "long_dropout": "one buoy is missing for 10-40 s at a time, seen for 3-8 s in between",
+    "all_dropout": "nothing is detected for 5-15 s at a time, seen for 5-10 s in between",
+    "short_range": "buoys are only detected within 3-7 m",
+    "color_range": "one color is only detected within 3-7 m",
+    "near_limit": "buoys closer than 1.5-4 m are not detected",
+    "partly_hidden": "a buoy's box is too small for 2-8 s at a time: it looks 1.3-2.5 times as far",
+    "false_flicker": "random boxes of any size, anywhere, in 20 % of the images",
+    "false_fixed": "2-4 things near the course look like buoys, of any size, in most images",
+    "false_on_boat": "something on the boat or the lens looks like a buoy: always the same box",
     "blind": "no detections at all; both gates are straight ahead",
 }
 
@@ -162,6 +171,22 @@ def drive(course, fault, rng, world_name, verbose):
             yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y**2 + q.z**2))
             state["pose"] = world_to_course(course, pos.x, pos.y, yaw)
 
+    limit, bad_label = rng.uniform(3, 7), rng.choice([RED, GREEN])  # short_range, color_range
+    near_limit = rng.uniform(1.5, 4)
+    periods = {"long_dropout": ((10, 40), (3, 8)), "all_dropout": ((5, 15), (5, 10)), "partly_hidden": ((2, 8), (2, 8))}
+    gone = {"from": 0.0, "until": 0.0, "buoy": 0, "size": 1.0}
+    on_boat = (int(rng.choice([RED, GREEN])), rng.uniform(100, 1180), rng.uniform(10, 80))  # label, column, half size
+    false_fixed = []  # label, x, y, size factor
+    for _ in range(int(rng.integers(2, 5)) if fault == "false_fixed" else 0):
+        _, x, y = buoys[int(rng.integers(4))]
+        angle, d = rng.uniform(-math.pi, math.pi), rng.uniform(2, 6)
+        false_fixed.append((int(rng.choice([RED, GREEN])), x + d * math.cos(angle), y + d * math.sin(angle),
+                            math.exp(rng.uniform(-1.1, 1.1))))
+
+    def false_box(label, u, r):
+        return LabeledBoundingBox2D(label=int(label), min_x=int(u - r), max_x=int(u + r), min_y=int(360 - r),
+                                    max_y=int(360 + r))
+
     def column(x, y):
         """(image column, distance) of a point of the course, None if not in view."""
         px, py, yaw = state["pose"]
@@ -189,6 +214,13 @@ def drive(course, fault, rng, world_name, verbose):
         for i in range(4):
             if rng.random() < 0.04 * dt:
                 state["hidden"][i] = t + rng.uniform(1.0, 3.0)
+        if fault in periods and t >= gone["until"]:
+            away, back = periods[fault]
+            gone["from"] = t + rng.uniform(*back)
+            gone.update(until=gone["from"] + rng.uniform(*away), buoy=int(rng.integers(4)), size=1 / rng.uniform(1.3, 2.5))
+        is_gone = fault in periods and t >= gone["from"]
+        if is_gone and fault == "all_dropout":
+            msg.boxes = []
         size = 1 + 0.25 * side if fault == "box_size" else 1.0
         shift = side * FOCAL * math.radians(3) if fault == "bearing" else 0.0
         for box in msg.boxes:
@@ -199,12 +231,17 @@ def drive(course, fault, rng, world_name, verbose):
             i = min(near)[1] if near and min(near)[0] < 60 else None
             if i is not None and (t < state["hidden"][i] or (i == bad and fault == "buoy_unseen")):
                 continue
+            dist = places[i][1] if i is not None else 5.0
+            if (is_gone and fault == "long_dropout" and i == bad) or (fault == "near_limit" and dist < near_limit) or \
+                    (dist > limit and (fault == "short_range" or (fault == "color_range" and box.label == bad_label))):
+                continue
+            hidden = gone["size"] if is_gone and fault == "partly_hidden" and i == gone["buoy"] else 1.0
             if fault == "red_missing" and box.label == RED and rng.random() < 0.7:
                 continue
             if (i == bad and fault == "buoy_wrong_color") or rng.random() < wrong_color:
                 box.label = GREEN if box.label == RED else RED
             v = (box.min_y + box.max_y) / 2
-            w, h = ((b - a) * size * (1 + rng.normal(0, 0.06)) for a, b in ((box.min_x, box.max_x), (box.min_y, box.max_y)))
+            w, h = ((b - a) * size * hidden * (1 + rng.normal(0, 0.06)) for a, b in ((box.min_x, box.max_x), (box.min_y, box.max_y)))
             u += shift + rng.normal(0, 0.03 * w + 2)
             box.min_x, box.max_x = int(u - w / 2), int(u + w / 2)
             box.min_y, box.max_y = int(v - h / 2), int(v + h / 2)
@@ -213,9 +250,15 @@ def drive(course, fault, rng, world_name, verbose):
             for label, x, y in ghosts:
                 place = column(x, y)
                 if place is not None and place[1] < 12 and rng.random() < 0.12:
-                    r = FOCAL * 0.15 / place[1]
-                    out.boxes.append(LabeledBoundingBox2D(label=label, min_x=int(place[0] - r), max_x=int(place[0] + r),
-                                                          min_y=int(360 - r), max_y=int(360 + r)))
+                    out.boxes.append(false_box(label, place[0], FOCAL * 0.15 / place[1]))
+            for label, x, y, scale in false_fixed:
+                place = column(x, y)
+                if place is not None and rng.random() < 0.6:
+                    out.boxes.append(false_box(label, place[0], FOCAL * 0.15 / place[1] / scale))
+            if fault == "false_flicker" and rng.random() < 0.2:
+                out.boxes.append(false_box(rng.choice([RED, GREEN]), rng.uniform(0, 1280), math.exp(rng.uniform(1.6, 5))))
+            if fault == "false_on_boat" and rng.random() < 0.9:
+                out.boxes.append(false_box(*on_boat))
         box_queue.append((t + (0.4 if fault == "slow_perception" else 0.05), out))
 
     def thrust_callback(msg):

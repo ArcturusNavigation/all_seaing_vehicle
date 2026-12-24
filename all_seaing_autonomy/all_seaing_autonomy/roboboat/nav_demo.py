@@ -220,10 +220,10 @@ class NavDemo(TaskServerBase):
             return
 
         t = self.now()
-        detections, age = self.get_detections(t)
+        detections = self.get_detections(t)
         # the command must not depend on the wall clock: the sim can be slower than real time
         yaw_rate = self.gyro[1] if self.use_gyro and abs(t - self.gyro[0]) < 0.5 else None
-        cmd = self.nav.update(t, detections, yaw_rate, age)
+        cmd = self.nav.update(t, detections, yaw_rate)
         self.send_vel_cmd(cmd.vx * self.length_scale, cmd.vy * self.length_scale, cmd.wz)
         self.log_estimate(t, cmd)
         self.publish_markers()
@@ -236,12 +236,12 @@ class NavDemo(TaskServerBase):
                 self.mark_unsuccessful()
 
     def get_detections(self, t):
-        """(detections of all cameras since the last ones, their age), (None, 0) if there is no new image."""
+        """Detections of all cameras since the last ones, None if there is no new image."""
         with self.lock:
             # one set per image of the front camera, or without it when it doesn't send any
             if not self.new_boxes or (all(camera != self.cameras[0] for camera, _ in self.new_boxes)
                                       and len(self.new_boxes) < 2 * len(self.cameras)):
-                return None, 0.0
+                return None
             boxes, self.new_boxes = dict(self.new_boxes), []  # the latest of every camera
         detections, stamp = [], None
         for camera, msg in boxes.items():
@@ -254,12 +254,9 @@ class NavDemo(TaskServerBase):
                 abs(math.remainder(d[1] - o[1], 2 * math.pi)) < math.radians(4) and abs(d[2] - o[2]) < 0.3 * o[2]
                 for o in detections)] if detections else found
         if stamp is None:
-            return None, 0.0
-        age = t - (stamp.sec + stamp.nanosec * 1e-9)
-        self.status.timing("detection_age_ms", age * 1e3)
-        if not 0.0 <= age < 1.0:  # the clocks don't agree
-            age = 0.15
-        return detections, age
+            return None
+        self.status.timing("detection_age_ms", (t - (stamp.sec + stamp.nanosec * 1e-9)) * 1e3)
+        return detections
 
     def log_estimate(self, t, cmd):
         """Twice per second, what the guidance believes and does (run log), relative to the boat [m]."""

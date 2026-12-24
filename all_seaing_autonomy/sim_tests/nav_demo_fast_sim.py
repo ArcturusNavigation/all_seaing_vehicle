@@ -45,6 +45,7 @@ THRUSTER_ANGLE = math.radians(67.5)
 DRAG = np.array([50.0, 50.0, 200.0])
 SMOOTHING = 0.8
 THRUST = 40.0
+BUOY_RADIUS = 0.15
 
 
 @dataclass
@@ -85,6 +86,21 @@ FAULTS = {
     "narrow_view": "only the front camera, 80 deg",
     "no_gyro": "no yaw rate for the whole run",
     "slow_perception": "detections at 2 Hz and 0.4 s old",
+    # detections that are missing for long or depend on the distance
+    "two_unseen": "one buoy of each gate is never detected",
+    "long_dropout": "one buoy is missing for 10-40 s at a time, seen for 3-8 s in between",
+    "all_dropout": "nothing is detected for 5-15 s at a time, seen for 5-10 s in between",
+    "low_rate": "every buoy is missed in 75-90 % of the images",
+    "short_range": "buoys are only detected within 3-7 m",
+    "color_range": "one color is only detected within 3-7 m",
+    "buoy_range": "one buoy is only detected within 2-5 m",
+    "near_limit": "buoys closer than 1.5-4 m are not detected",
+    "partly_hidden": "a buoy's box is too small for 2-8 s at a time: it looks 1.3-2.5 times as far",
+    # false detections: the range follows from the box size, so it can be anything
+    "false_flicker": "random boxes in 10-30 % of the images, of any size, anywhere in view",
+    "false_fixed": "2-4 things near the course look like buoys, of any size, in most images",
+    "false_on_boat": "something on the boat or the lens looks like a buoy: always the same box",
+    "double_boxes": "half of the buoys' boxes come with a second one of another size (reflection)",
 }
 
 
@@ -170,6 +186,45 @@ class Sensors:
 
         self.ghosts = [(str(rng.choice(["red", "green"])), *aside()) for _ in range(cond.ghosts)]
 
+        extra = self.extra = np.random.default_rng(rng.integers(2**32))  # for the faults below
+        faults, n = self.faults, len(self.buoys)
+        self.unseen = {self.bad_buoy} if "buoy_unseen" in faults else set()
+        if "two_unseen" in faults:
+            self.unseen = {int(extra.integers(2)), 2 + int(extra.integers(2))}
+        self.far, self.near = [math.inf] * n, 0.0
+        short, bad_color = extra.uniform(3, 7), extra.choice(["red", "green"])
+        for i, (color, _, _) in enumerate(self.buoys):
+            if "short_range" in faults or ("color_range" in faults and color == bad_color):
+                self.far[i] = short
+            if "buoy_range" in faults and i == self.bad_buoy:
+                self.far[i] = extra.uniform(2, 5)
+        if "near_limit" in faults:
+            self.near = extra.uniform(1.5, 4)
+        self.rate = extra.uniform(0.1, 0.25) if "low_rate" in faults else 1.0
+        self.gone = {"long_dropout": [0.0, 0.0], "all_dropout": [0.0, 0.0], "partly_hidden": [0.0, 0.0]}  # from, until
+        self.hidden_buoy, self.hidden_scale = 0, 1.0
+        self.flicker = extra.uniform(1, 3)
+        self.false_fixed = []  # (color, x, y, size factor)
+        if "false_fixed" in faults:
+            for _ in range(int(extra.integers(2, 5))):
+                _, x, y = self.buoys[int(extra.integers(n))]
+                angle, d = extra.uniform(-math.pi, math.pi), extra.uniform(2, 6)
+                self.false_fixed.append((str(extra.choice(["red", "green"])), x + d * math.cos(angle),
+                                         y + d * math.sin(angle), math.exp(extra.uniform(-1.1, 1.1))))
+        self.on_boat = (str(extra.choice(["red", "green"])), extra.uniform(-0.5, 0.5) * cond.fov, extra.uniform(0.5, 8))
+
+    def is_gone(self, fault, t, away, back):
+        """Whether a fault that comes and goes is active; new times (uniform within away and back) when it ends."""
+        if fault not in self.faults:
+            return False
+        start, end = self.gone[fault]
+        if t >= end:
+            start = t + self.extra.uniform(*back) * (0.5 if end == 0 else 1)
+            self.gone[fault] = [start, start + self.extra.uniform(*away)]
+            self.hidden_buoy = int(self.extra.integers(len(self.buoys)))
+            self.hidden_scale = self.extra.uniform(1.3, 2.5)
+        return t >= start
+
     def yaw_rate(self, true_rate):
         """Gyro [rad/s], None if there is none."""
         return None if "no_gyro" in self.faults else true_rate + self.gyro_bias + self.rng.normal(0, 0.01)
@@ -180,32 +235,52 @@ class Sensors:
         if rng.random() < 0.05 * dt:
             self.all_blackout = t + rng.uniform(0.5, 2.5)
         R = np.array([[math.cos(pose[2]), -math.sin(pose[2])], [math.sin(pose[2]), math.cos(pose[2])]])
-        if t < self.all_blackout or "blind" in faults:
+        if t < self.all_blackout or "blind" in faults or self.is_gone("all_dropout", t, (5, 15), (5, 10)):
             return []
+        long_dropout = self.is_gone("long_dropout", t, (10, 40), (3, 8))
+        partly_hidden = self.is_gone("partly_hidden", t, (2, 8), (2, 8))
+        places = [R.T @ (np.array([x, y]) - pose[:2]) for _, x, y in self.buoys]
+        places = [(float(np.linalg.norm(p)), math.atan2(p[1], p[0])) for p in places]
 
-        def look(color, x, y, prob):
+        def look(color, x, y, prob, size=1.0):
             p = R.T @ (np.array([x, y]) - pose[:2])
             dist, bearing = float(np.linalg.norm(p)), math.atan2(p[1], p[0])
             if dist > c.max_range or abs(bearing) > c.fov / 2 or rng.random() > prob * (1 - 0.6 * (dist / c.max_range)**2):
                 return
             detections.append((color, bearing + self.bearing_bias + rng.normal(0, c.bearing_noise),
-                               dist * c.range_scale * max(0.3, 1 + rng.normal(0, c.range_noise))))
+                               size * dist * c.range_scale * max(0.3, 1 + rng.normal(0, c.range_noise))))
 
         detections = []
         for i, (color, x, y) in enumerate(self.buoys):
             if rng.random() < c.blackout_rate * dt:
                 self.blackout[i] = t + rng.uniform(1.0, 4.0)
             bad = i == self.bad_buoy
-            if t < self.blackout[i] or (bad and "buoy_unseen" in faults):
+            dist, bearing = places[i]
+            if t < self.blackout[i] or i in self.unseen or (bad and long_dropout) or not self.near < dist < self.far[i] \
+                    or (self.rate < 1 and self.extra.random() > self.rate):
                 continue
+            if any(d < dist and abs(math.remainder(b - bearing, 2 * math.pi)) < BUOY_RADIUS / d for d, b in places):
+                continue  # behind another buoy
             if (bad and "buoy_wrong_color" in faults) or rng.random() < c.wrong_color:
                 color = "green" if color == "red" else "red"
             if (bad and "buoy_uncolored" in faults) or rng.random() < 0.05 \
                     or (color == "red" and "red_as_other" in faults and rng.random() < 0.8):
                 color = None
-            look(color, x, y, c.detect_prob)
+            size = self.hidden_scale if partly_hidden and i == self.hidden_buoy else 1.0
+            look(color, x, y, c.detect_prob, size)
+            if "double_boxes" in faults and self.extra.random() < 0.5:
+                look(color, x, y, c.detect_prob, size * self.extra.choice([0.6, 1.6]))
         for color, x, y in self.ghosts:
             look(color, x, y, 0.15 * c.detect_prob)
+        for color, x, y, size in self.false_fixed:
+            look(color, x, y, 0.8, size)
+        if "false_flicker" in faults:
+            for _ in range(self.extra.poisson(self.flicker * 0.1)):
+                detections.append((str(self.extra.choice(["red", "green"])), self.extra.uniform(-0.5, 0.5) * c.fov,
+                                   math.exp(self.extra.uniform(math.log(0.5), math.log(20)))))
+        if "false_on_boat" in faults and self.extra.random() < 0.9:
+            color, bearing, dist = self.on_boat
+            detections.append((color, bearing, dist * (1 + self.extra.normal(0, 0.03))))
         return detections
 
 
@@ -223,7 +298,6 @@ def simulate(course, seed, overrides=None, log=None, faults=()):
     history = deque()
     trajectory, cmd, states = [], (0, 0, 0), []
     done_at = None
-    age = max(0.0, cond.latency - rng.uniform(0, 0.1))  # from the image stamp, which can be late itself
     frame = 30 if "slow_perception" in faults else 6
     for k in range(int(TIME_LIMIT * 1.05 / DT)):
         t = k * DT
@@ -238,7 +312,7 @@ def simulate(course, seed, overrides=None, log=None, faults=()):
             states.append(state())
         if k % CONTROL_EVERY == 0:
             detections = sensors.detect(t, history[0][1], frame * DT) if k % frame == 0 else None
-            cmd = nav.update(t, detections, sensors.yaw_rate(boat.vel[2]), age)
+            cmd = nav.update(t, detections, sensors.yaw_rate(boat.vel[2]))
         if nav.done:
             done_at = done_at or t
             if t > done_at + 2.0:

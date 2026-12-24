@@ -8,11 +8,10 @@
     other_labels: [yellow_buoy, black_buoy]  # buoys whose color YOLO got wrong (red under glare, green in shade)
     buoy_height: 0.3  # visible height above the water [m]: what the box covers
     buoy_aspect: 1.0  # width / height
-    clear_dist: 2.0  # a gate this far behind base_link is passed [m]: more than the stern
+    clear_dist: 2.5  # a gate this far behind base_link is passed [m]: more than the stern
     search_distance: 34.0  # without a gate 2, stop this far past gate 1 [m]: not more than the pool allows
     # ---- speeds [m/s] ----
-    speed: 0.5  # towards and through a gate
-    search_speed: 0.8  # without a gate
+    speed: 0.5
     # ---- same as xdrive_controller's in vehicle.launch.py ----
     drag_constants: [50.0, 50.0, 200.0]
     # ---- inputs ----
